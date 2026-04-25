@@ -33,7 +33,10 @@ Implements the following components:
   clients connected via ExpressRoute or VPN
 """
 
+import base64
+
 import pulumi
+import pulumi_tls as tls
 from pulumi_azure_native import (
     applicationinsights,
     authorization,
@@ -258,41 +261,61 @@ authorization.RoleAssignment(
 )
 
 # Self-signed TLS certificate stored in Key Vault.
-# The certificate is created via the ARM management plane so it is not
-# blocked by the Key Vault network ACLs.
+# The certificate is created using the pulumi-tls provider and stored as a
+# Key Vault secret via the ARM management plane so it is not blocked by the
+# Key Vault network ACLs.
 # Replace with a CA-signed certificate (e.g. from Let's Encrypt or an
 # internal PKI) before exposing this endpoint to the internet.
-kv_cert = keyvault.Certificate(
+_tls_key = tls.PrivateKey(
+    f"{prefix}-appgw-cert-key",
+    algorithm="RSA",
+    rsa_bits=2048,
+)
+
+_tls_cert = tls.SelfSignedCert(
+    f"{prefix}-appgw-cert-crt",
+    private_key_pem=_tls_key.private_key_pem,
+    subject=tls.SelfSignedCertSubjectArgs(
+        common_name="appgateway",
+    ),
+    validity_period_hours=8760,  # 365 days
+    allowed_uses=["digital_signature", "key_encipherment", "server_auth"],
+)
+
+
+def _pkcs12_b64(private_key_pem: str, cert_pem: str) -> str:
+    """Bundle a PEM private key and certificate into a base64-encoded PKCS12."""
+    from cryptography.hazmat.primitives.serialization import (
+        NoEncryption,
+        load_pem_private_key,
+    )
+    from cryptography.hazmat.primitives.serialization import pkcs12 as _pkcs12
+    from cryptography.x509 import load_pem_x509_certificate
+
+    key = load_pem_private_key(private_key_pem.encode(), password=None)
+    cert = load_pem_x509_certificate(cert_pem.encode())
+    p12 = _pkcs12.serialize_key_and_certificates(
+        name=b"appgateway",
+        key=key,
+        cert=cert,
+        cas=None,
+        encryption_algorithm=NoEncryption(),
+    )
+    return base64.b64encode(p12).decode("utf-8")
+
+
+# Store the PKCS12 bundle as a Key Vault secret so the Application Gateway
+# can retrieve it via the secrets/ URL at runtime.
+kv_cert = keyvault.Secret(
     f"{prefix}-appgw-cert",
     resource_group_name=rg.name,
     vault_name=key_vault.name,
-    certificate_name=f"{prefix}-appgw-cert",
-    properties=keyvault.CertificatePropertiesArgs(
-        certificate_policy=keyvault.CertificatePolicyArgs(
-            key_properties=keyvault.KeyPropertiesArgs(
-                exportable=True,
-                key_size=2048,
-                key_type="RSA",
-                reuse_key=False,
-            ),
-            secret_properties=keyvault.SecretPropertiesArgs(
-                content_type="application/x-pkcs12",
-            ),
-            x509_certificate_properties=keyvault.X509CertificatePropertiesArgs(
-                key_usage=["digitalSignature", "keyEncipherment"],
-                subject="CN=appgateway",
-                validity_in_months=12,
-            ),
-            issuer_parameters=keyvault.IssuerParametersArgs(
-                name="Self",
-            ),
-            lifetime_actions=[
-                keyvault.LifetimeActionArgs(
-                    action=keyvault.ActionArgs(action_type="AutoRenew"),
-                    trigger=keyvault.TriggerArgs(days_before_expiry=30),
-                )
-            ],
-        )
+    secret_name=f"{prefix}-appgw-cert",
+    properties=keyvault.SecretPropertiesArgs(
+        value=pulumi.Output.all(
+            _tls_key.private_key_pem, _tls_cert.cert_pem
+        ).apply(lambda args: _pkcs12_b64(args[0], args[1])),
+        content_type="application/x-pkcs12",
     ),
 )
 
