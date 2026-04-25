@@ -1,9 +1,11 @@
 name: pulumi-azure-arch
+description: A minimal Azure Native Python Pulumi program
 runtime:
   name: python
   options:
+    toolchain: pip
     virtualenv: venv
-description: >
-  Azure Web Application Architecture with App Gateway WAF_v2, zone-redundant
-  App Service, Private Endpoints, Azure SQL Database, Key Vault, Storage,
-  DDoS Protection, Application Insights, and Azure Monitor.
+config:
+  pulumi:tags:
+    value:
+      pulumi:template: azure-python
