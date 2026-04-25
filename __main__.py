@@ -34,12 +34,12 @@ Implements the following components:
 """
 
 import pulumi
-import pulumi_azure_native as azure_native
 from pulumi_azure_native import (
+    applicationinsights,
     authorization,
-    insights,
     keyvault,
     managedidentity,
+    monitor,
     network,
     operationalinsights,
     resources,
@@ -153,7 +153,7 @@ log_workspace = operationalinsights.Workspace(
     retention_in_days=30,
 )
 
-app_insights = insights.Component(
+app_insights = applicationinsights.Component(
     f"{prefix}-app-insights",
     resource_group_name=rg.name,
     location=rg.location,
@@ -714,19 +714,19 @@ authorization.RoleAssignment(
 # ---------------------------------------------------------------------------
 
 # Application Gateway: all log categories + AllMetrics
-insights.DiagnosticSetting(
+monitor.DiagnosticSetting(
     f"{prefix}-appgw-diag",
     resource_uri=app_gateway.id,
     name=f"{prefix}-appgw-diag",
     workspace_id=log_workspace.id,
     logs=[
-        insights.LogSettingsArgs(
+        monitor.LogSettingsArgs(
             category_group="allLogs",
             enabled=True,
         )
     ],
     metrics=[
-        insights.MetricSettingsArgs(
+        monitor.MetricSettingsArgs(
             category="AllMetrics",
             enabled=True,
         )
@@ -734,19 +734,19 @@ insights.DiagnosticSetting(
 )
 
 # SQL Server: all log categories + AllMetrics
-insights.DiagnosticSetting(
+monitor.DiagnosticSetting(
     f"{prefix}-sql-diag",
     resource_uri=sql_server.id,
     name=f"{prefix}-sql-diag",
     workspace_id=log_workspace.id,
     logs=[
-        insights.LogSettingsArgs(
+        monitor.LogSettingsArgs(
             category_group="allLogs",
             enabled=True,
         )
     ],
     metrics=[
-        insights.MetricSettingsArgs(
+        monitor.MetricSettingsArgs(
             category="AllMetrics",
             enabled=True,
         )
@@ -754,19 +754,19 @@ insights.DiagnosticSetting(
 )
 
 # Key Vault: all log categories + AllMetrics
-insights.DiagnosticSetting(
+monitor.DiagnosticSetting(
     f"{prefix}-kv-diag",
     resource_uri=key_vault.id,
     name=f"{prefix}-kv-diag",
     workspace_id=log_workspace.id,
     logs=[
-        insights.LogSettingsArgs(
+        monitor.LogSettingsArgs(
             category_group="allLogs",
             enabled=True,
         )
     ],
     metrics=[
-        insights.MetricSettingsArgs(
+        monitor.MetricSettingsArgs(
             category="AllMetrics",
             enabled=True,
         )
@@ -777,7 +777,7 @@ insights.DiagnosticSetting(
 # Autoscale — enforce a minimum of 3 instances on the App Service Plan so
 # that zone-redundancy is preserved and accidental scale-in is prevented
 # ---------------------------------------------------------------------------
-insights.AutoscaleSetting(
+monitor.AutoscaleSetting(
     f"{prefix}-asp-autoscale",
     resource_group_name=rg.name,
     autoscale_setting_name=f"{prefix}-asp-autoscale",
@@ -785,9 +785,9 @@ insights.AutoscaleSetting(
     enabled=True,
     target_resource_uri=app_service_plan.id,
     profiles=[
-        insights.AutoscaleProfileArgs(
+        monitor.AutoscaleProfileArgs(
             name="default",
-            capacity=insights.ScaleCapacityArgs(
+            capacity=monitor.ScaleCapacityArgs(
                 default="3",
                 minimum="3",
                 maximum="10",
@@ -800,7 +800,7 @@ insights.AutoscaleSetting(
 # ---------------------------------------------------------------------------
 # Azure Monitor Action Group + WAF Blocked Requests alert
 # ---------------------------------------------------------------------------
-action_group = insights.ActionGroup(
+action_group = monitor.ActionGroup(
     f"{prefix}-action-group",
     resource_group_name=rg.name,
     action_group_name=f"{prefix}-action-group",
@@ -809,7 +809,7 @@ action_group = insights.ActionGroup(
     enabled=True,
     email_receivers=(
         [
-            insights.EmailReceiverArgs(
+            monitor.EmailReceiverArgs(
                 name="admin-email",
                 email_address=alert_email,
                 use_common_alert_schema=True,
@@ -821,7 +821,7 @@ action_group = insights.ActionGroup(
 )
 
 # Alert fires when WAF blocks more than 10 requests in any 5-minute window
-insights.MetricAlert(
+monitor.MetricAlert(
     f"{prefix}-waf-blocked-alert",
     resource_group_name=rg.name,
     rule_name=f"{prefix}-waf-blocked-alert",
@@ -834,12 +834,12 @@ insights.MetricAlert(
     window_size="PT5M",  # 5-minute evaluation window
     evaluation_frequency="PT1M",
     scopes=[app_gateway.id],
-    criteria=insights.MetricAlertSingleResourceMultipleMetricCriteriaArgs(
+    criteria=monitor.MetricAlertSingleResourceMultipleMetricCriteriaArgs(
         odata_type=(
             "Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria"
         ),
         all_of=[
-            insights.MetricCriteriaArgs(
+            monitor.MetricCriteriaArgs(
                 name="waf-blocked-requests",
                 metric_name="BlockedRequestCount",
                 metric_namespace="Microsoft.Network/applicationGateways",
@@ -851,7 +851,7 @@ insights.MetricAlert(
         ],
     ),
     actions=[
-        insights.MetricAlertActionArgs(
+        monitor.MetricAlertActionArgs(
             action_group_id=action_group.id,
         )
     ],
