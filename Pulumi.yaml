@@ -1,0 +1,9 @@
+name: pulumi-azure-arch
+runtime:
+  name: python
+  options:
+    virtualenv: venv
+description: >
+  Azure Web Application Architecture with App Gateway WAF_v2, zone-redundant
+  App Service, Private Endpoints, Azure SQL Database, Key Vault, Storage,
+  DDoS Protection, Application Insights, and Azure Monitor.
