@@ -1,23 +1,36 @@
 """Azure Web Application Architecture
 
 Implements the following components:
-- Virtual Network with three subnets:
+- Virtual Network with four subnets:
     • Application Gateway subnet
     • App Service integration subnet (delegated to Microsoft.Web/serverFarms)
     • Private endpoint subnet
+    • DNS Resolver inbound subnet (delegated to Microsoft.Network/dnsResolvers)
 - DDoS Protection Plan (attached to the VNet)
 - Azure Application Gateway (WAF_v2) with WAF Policy (OWASP 3.2, Prevention)
+    • HTTPS listener with a self-signed TLS certificate stored in Key Vault
+      (replace with a CA-signed cert for production)
+    • Permanent HTTP → HTTPS redirect
+    • User-assigned managed identity for Key Vault certificate access
 - Zone-redundant App Service Plan (PremiumV3 P1v3) and Web App
     • System-assigned Managed Identity
     • VNet integration via the integration subnet
+    • Autoscale profile enforcing a minimum of 3 instances
 - Azure SQL Server + Database (zone-redundant GeneralPurpose)
+    • Server-level blob auditing routed to Azure Monitor
+    • Threat Detection / Security Alert Policy
 - Azure Key Vault (RBAC-based, soft-delete, public access disabled)
+    • Self-signed TLS certificate for the Application Gateway HTTPS listener
 - Azure Storage Account (ZRS, public access disabled)
 - Private DNS Zones for each service, linked to the VNet
 - Private Endpoints for App Service, SQL, Key Vault, and Storage
 - Log Analytics Workspace + Application Insights (workspace-based)
+    • Diagnostic settings on App Gateway, SQL Server, and Key Vault
+- Azure Monitor Action Group + WAF Blocked Requests metric alert
 - Role Assignments so the Web App identity can read Key Vault secrets
   and write to Storage blobs
+- Azure Private DNS Resolver with an inbound endpoint for on-premises
+  clients connected via ExpressRoute or VPN
 """
 
 import pulumi
@@ -26,6 +39,7 @@ from pulumi_azure_native import (
     authorization,
     insights,
     keyvault,
+    managedidentity,
     network,
     operationalinsights,
     resources,
@@ -42,6 +56,8 @@ location: str = config.get("location") or "eastus"
 prefix: str = config.get("prefix") or "webapp"
 sql_admin_login: str = config.get("sqlAdminLogin") or "sqladmin"
 sql_admin_password = config.require_secret("sqlAdminPassword")
+# Optional: set to an e-mail address to receive WAF alert notifications
+alert_email: str = config.get("alertEmail") or ""
 
 client_config = authorization.get_client_config()
 subscription_id: str = client_config.subscription_id
@@ -109,6 +125,21 @@ private_endpoint_subnet = network.Subnet(
     address_prefix="10.0.3.0/24",
     private_endpoint_network_policies="Disabled",
     opts=pulumi.ResourceOptions(depends_on=[integration_subnet]),
+)
+
+# DNS Resolver inbound subnet — delegated to Microsoft.Network/dnsResolvers
+dns_resolver_subnet = network.Subnet(
+    f"{prefix}-dns-resolver-subnet",
+    resource_group_name=rg.name,
+    virtual_network_name=vnet.name,
+    address_prefix="10.0.4.0/28",
+    delegations=[
+        network.DelegationArgs(
+            name="dns-resolver-delegation",
+            service_name="Microsoft.Network/dnsResolvers",
+        )
+    ],
+    opts=pulumi.ResourceOptions(depends_on=[private_endpoint_subnet]),
 )
 
 # ---------------------------------------------------------------------------
@@ -179,6 +210,100 @@ web_app = web.WebApp(
 )
 
 # ---------------------------------------------------------------------------
+# User-assigned managed identity for the Application Gateway
+# The gateway uses this identity to pull the TLS certificate from Key Vault
+# at runtime without storing credential material in the configuration.
+# ---------------------------------------------------------------------------
+appgw_identity = managedidentity.UserAssignedIdentity(
+    f"{prefix}-appgw-identity",
+    resource_group_name=rg.name,
+    location=rg.location,
+)
+
+# ---------------------------------------------------------------------------
+# Azure Key Vault (RBAC mode, soft-delete, public access disabled)
+# ---------------------------------------------------------------------------
+key_vault = keyvault.Vault(
+    f"{prefix}-kv",
+    resource_group_name=rg.name,
+    location=rg.location,
+    properties=keyvault.VaultPropertiesArgs(
+        tenant_id=tenant_id,
+        sku=keyvault.SkuArgs(name="standard", family="A"),
+        enable_rbac_authorization=True,
+        enabled_for_template_deployment=True,
+        enable_soft_delete=True,
+        soft_delete_retention_in_days=90,
+        public_network_access="Disabled",
+        network_acls=keyvault.NetworkRuleSetArgs(
+            default_action="Deny",
+            bypass="AzureServices",
+        ),
+    ),
+)
+
+# Grant the App Gateway managed identity read access to Key Vault secrets so
+# it can retrieve the TLS certificate at runtime.
+# Built-in role: Key Vault Secrets User (4633458b-17de-408a-b874-0445c86b69e6)
+authorization.RoleAssignment(
+    f"{prefix}-appgw-kv-secrets-user",
+    scope=key_vault.id,
+    role_definition_id=(
+        f"/subscriptions/{subscription_id}"
+        "/providers/Microsoft.Authorization/roleDefinitions"
+        "/4633458b-17de-408a-b874-0445c86b69e6"
+    ),
+    principal_id=appgw_identity.principal_id,
+    principal_type="ServicePrincipal",
+)
+
+# Self-signed TLS certificate stored in Key Vault.
+# The certificate is created via the ARM management plane so it is not
+# blocked by the Key Vault network ACLs.
+# Replace with a CA-signed certificate (e.g. from Let's Encrypt or an
+# internal PKI) before exposing this endpoint to the internet.
+kv_cert = keyvault.Certificate(
+    f"{prefix}-appgw-cert",
+    resource_group_name=rg.name,
+    vault_name=key_vault.name,
+    certificate_name=f"{prefix}-appgw-cert",
+    properties=keyvault.CertificatePropertiesArgs(
+        certificate_policy=keyvault.CertificatePolicyArgs(
+            key_properties=keyvault.KeyPropertiesArgs(
+                exportable=True,
+                key_size=2048,
+                key_type="RSA",
+                reuse_key=False,
+            ),
+            secret_properties=keyvault.SecretPropertiesArgs(
+                content_type="application/x-pkcs12",
+            ),
+            x509_certificate_properties=keyvault.X509CertificatePropertiesArgs(
+                key_usage=["digitalSignature", "keyEncipherment"],
+                subject="CN=appgateway",
+                validity_in_months=12,
+            ),
+            issuer_parameters=keyvault.IssuerParametersArgs(
+                name="Self",
+            ),
+            lifetime_actions=[
+                keyvault.LifetimeActionArgs(
+                    action=keyvault.ActionArgs(action_type="AutoRenew"),
+                    trigger=keyvault.TriggerArgs(days_before_expiry=30),
+                )
+            ],
+        )
+    ),
+)
+
+# Versionless secret URL — the App Gateway always fetches the latest version,
+# enabling seamless certificate rotation without a gateway reconfiguration.
+kv_cert_secret_url = pulumi.Output.all(
+    key_vault.properties.apply(lambda p: p.vault_uri),
+    kv_cert.name,
+).apply(lambda args: f"{args[0].rstrip('/')}/secrets/{args[1]}")
+
+# ---------------------------------------------------------------------------
 # Application Gateway (WAF_v2) with WAF Policy
 # ---------------------------------------------------------------------------
 appgw_pip = network.PublicIPAddress(
@@ -230,6 +355,13 @@ app_gateway = network.ApplicationGateway(
     application_gateway_name=_appgw_name,
     resource_group_name=rg.name,
     location=rg.location,
+    # User-assigned identity so the gateway can pull the TLS cert from Key Vault
+    identity=network.ManagedServiceIdentityArgs(
+        type="UserAssigned",
+        user_assigned_identities=appgw_identity.id.apply(
+            lambda id_: {id_: {}}
+        ),
+    ),
     sku=network.ApplicationGatewaySkuArgs(
         name="WAF_v2",
         tier="WAF_v2",
@@ -251,6 +383,13 @@ app_gateway = network.ApplicationGateway(
     frontend_ports=[
         network.ApplicationGatewayFrontendPortArgs(name="http-port", port=80),
         network.ApplicationGatewayFrontendPortArgs(name="https-port", port=443),
+    ],
+    # TLS certificate pulled from Key Vault at runtime via the managed identity
+    ssl_certificates=[
+        network.ApplicationGatewaySslCertificateArgs(
+            name="appgw-tls-cert",
+            key_vault_secret_id=kv_cert_secret_url,
+        )
     ],
     # Backend pool points at the App Service hostname; DNS inside the VNet
     # resolves it to the private endpoint IP via the linked Private DNS Zone.
@@ -276,7 +415,7 @@ app_gateway = network.ApplicationGateway(
         )
     ],
     http_listeners=[
-        # NOTE: For production, add an HTTPS listener with a TLS certificate.
+        # HTTP listener — receives port-80 traffic then redirects to HTTPS
         network.ApplicationGatewayHttpListenerArgs(
             name="http-listener",
             frontend_ip_configuration=network.SubResourceArgs(
@@ -292,16 +431,77 @@ app_gateway = network.ApplicationGateway(
                 )
             ),
             protocol="Http",
+        ),
+        # HTTPS listener — terminates TLS using the Key Vault certificate
+        network.ApplicationGatewayHttpListenerArgs(
+            name="https-listener",
+            frontend_ip_configuration=network.SubResourceArgs(
+                id=rg.name.apply(
+                    lambda r: _appgw_sub_id(
+                        r, "frontendIPConfigurations", "appgw-frontend-ip"
+                    )
+                )
+            ),
+            frontend_port=network.SubResourceArgs(
+                id=rg.name.apply(
+                    lambda r: _appgw_sub_id(r, "frontendPorts", "https-port")
+                )
+            ),
+            protocol="Https",
+            ssl_certificate=network.SubResourceArgs(
+                id=rg.name.apply(
+                    lambda r: _appgw_sub_id(
+                        r, "sslCertificates", "appgw-tls-cert"
+                    )
+                )
+            ),
+        ),
+    ],
+    # Permanent HTTP → HTTPS redirect preserving path and query string
+    redirect_configurations=[
+        network.ApplicationGatewayRedirectConfigurationArgs(
+            name="http-to-https",
+            redirect_type="Permanent",
+            target_listener=network.SubResourceArgs(
+                id=rg.name.apply(
+                    lambda r: _appgw_sub_id(
+                        r, "httpListeners", "https-listener"
+                    )
+                )
+            ),
+            include_path=True,
+            include_query_string=True,
         )
     ],
     request_routing_rules=[
+        # Priority 100: HTTP traffic permanently redirected to HTTPS
         network.ApplicationGatewayRequestRoutingRuleArgs(
-            name="http-routing-rule",
+            name="http-to-https-rule",
             rule_type="Basic",
             priority=100,
             http_listener=network.SubResourceArgs(
                 id=rg.name.apply(
                     lambda r: _appgw_sub_id(r, "httpListeners", "http-listener")
+                )
+            ),
+            redirect_configuration=network.SubResourceArgs(
+                id=rg.name.apply(
+                    lambda r: _appgw_sub_id(
+                        r, "redirectConfigurations", "http-to-https"
+                    )
+                )
+            ),
+        ),
+        # Priority 200: HTTPS traffic routed to the App Service backend
+        network.ApplicationGatewayRequestRoutingRuleArgs(
+            name="https-routing-rule",
+            rule_type="Basic",
+            priority=200,
+            http_listener=network.SubResourceArgs(
+                id=rg.name.apply(
+                    lambda r: _appgw_sub_id(
+                        r, "httpListeners", "https-listener"
+                    )
                 )
             ),
             backend_address_pool=network.SubResourceArgs(
@@ -320,7 +520,7 @@ app_gateway = network.ApplicationGateway(
                     )
                 )
             ),
-        )
+        ),
     ],
     firewall_policy=network.SubResourceArgs(id=waf_policy.id),
     enable_http2=True,
@@ -354,28 +554,6 @@ sql_database = sql.Database(
         tier="GeneralPurpose",
     ),
     zone_redundant=True,
-)
-
-# ---------------------------------------------------------------------------
-# Azure Key Vault (RBAC mode, soft-delete, public access disabled)
-# ---------------------------------------------------------------------------
-key_vault = keyvault.Vault(
-    f"{prefix}-kv",
-    resource_group_name=rg.name,
-    location=rg.location,
-    properties=keyvault.VaultPropertiesArgs(
-        tenant_id=tenant_id,
-        sku=keyvault.SkuArgs(name="standard", family="A"),
-        enable_rbac_authorization=True,
-        enabled_for_template_deployment=True,
-        enable_soft_delete=True,
-        soft_delete_retention_in_days=90,
-        public_network_access="Disabled",
-        network_acls=keyvault.NetworkRuleSetArgs(
-            default_action="Deny",
-            bypass="AzureServices",
-        ),
-    ),
 )
 
 # ---------------------------------------------------------------------------
@@ -532,6 +710,215 @@ authorization.RoleAssignment(
 )
 
 # ---------------------------------------------------------------------------
+# Diagnostic Settings — stream logs and metrics to Log Analytics
+# ---------------------------------------------------------------------------
+
+# Application Gateway: all log categories + AllMetrics
+insights.DiagnosticSetting(
+    f"{prefix}-appgw-diag",
+    resource_uri=app_gateway.id,
+    name=f"{prefix}-appgw-diag",
+    workspace_id=log_workspace.id,
+    logs=[
+        insights.LogSettingsArgs(
+            category_group="allLogs",
+            enabled=True,
+        )
+    ],
+    metrics=[
+        insights.MetricSettingsArgs(
+            category="AllMetrics",
+            enabled=True,
+        )
+    ],
+)
+
+# SQL Server: all log categories + AllMetrics
+insights.DiagnosticSetting(
+    f"{prefix}-sql-diag",
+    resource_uri=sql_server.id,
+    name=f"{prefix}-sql-diag",
+    workspace_id=log_workspace.id,
+    logs=[
+        insights.LogSettingsArgs(
+            category_group="allLogs",
+            enabled=True,
+        )
+    ],
+    metrics=[
+        insights.MetricSettingsArgs(
+            category="AllMetrics",
+            enabled=True,
+        )
+    ],
+)
+
+# Key Vault: all log categories + AllMetrics
+insights.DiagnosticSetting(
+    f"{prefix}-kv-diag",
+    resource_uri=key_vault.id,
+    name=f"{prefix}-kv-diag",
+    workspace_id=log_workspace.id,
+    logs=[
+        insights.LogSettingsArgs(
+            category_group="allLogs",
+            enabled=True,
+        )
+    ],
+    metrics=[
+        insights.MetricSettingsArgs(
+            category="AllMetrics",
+            enabled=True,
+        )
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# Autoscale — enforce a minimum of 3 instances on the App Service Plan so
+# that zone-redundancy is preserved and accidental scale-in is prevented
+# ---------------------------------------------------------------------------
+insights.AutoscaleSetting(
+    f"{prefix}-asp-autoscale",
+    resource_group_name=rg.name,
+    autoscale_setting_name=f"{prefix}-asp-autoscale",
+    location=rg.location,
+    enabled=True,
+    target_resource_uri=app_service_plan.id,
+    profiles=[
+        insights.AutoscaleProfileArgs(
+            name="default",
+            capacity=insights.ScaleCapacityArgs(
+                default="3",
+                minimum="3",
+                maximum="10",
+            ),
+            rules=[],
+        )
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# Azure Monitor Action Group + WAF Blocked Requests alert
+# ---------------------------------------------------------------------------
+action_group = insights.ActionGroup(
+    f"{prefix}-action-group",
+    resource_group_name=rg.name,
+    action_group_name=f"{prefix}-action-group",
+    location="global",
+    group_short_name="waf-alrt",
+    enabled=True,
+    email_receivers=(
+        [
+            insights.EmailReceiverArgs(
+                name="admin-email",
+                email_address=alert_email,
+                use_common_alert_schema=True,
+            )
+        ]
+        if alert_email
+        else []
+    ),
+)
+
+# Alert fires when WAF blocks more than 10 requests in any 5-minute window
+insights.MetricAlert(
+    f"{prefix}-waf-blocked-alert",
+    resource_group_name=rg.name,
+    rule_name=f"{prefix}-waf-blocked-alert",
+    description=(
+        "Fires when the Application Gateway WAF blocks more than 10 "
+        "requests in a 5-minute window"
+    ),
+    enabled=True,
+    severity=2,
+    window_size="PT5M",  # 5-minute evaluation window
+    evaluation_frequency="PT1M",
+    scopes=[app_gateway.id],
+    criteria=insights.MetricAlertSingleResourceMultipleMetricCriteriaArgs(
+        odata_type=(
+            "Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria"
+        ),
+        all_of=[
+            insights.MetricCriteriaArgs(
+                name="waf-blocked-requests",
+                metric_name="BlockedRequestCount",
+                metric_namespace="Microsoft.Network/applicationGateways",
+                operator="GreaterThan",
+                threshold=10,
+                time_aggregation="Total",
+                criterion_type="StaticThresholdCriterion",
+            )
+        ],
+    ),
+    actions=[
+        insights.MetricAlertActionArgs(
+            action_group_id=action_group.id,
+        )
+    ],
+    auto_mitigate=True,
+)
+
+# ---------------------------------------------------------------------------
+# SQL Auditing and Threat Detection
+# ---------------------------------------------------------------------------
+
+# Server-level blob auditing — results are routed to Azure Monitor / Log Analytics
+sql.ServerBlobAuditingPolicy(
+    f"{prefix}-sql-audit",
+    resource_group_name=rg.name,
+    server_name=sql_server.name,
+    blob_auditing_policy_name="default",
+    state="Enabled",
+    is_azure_monitor_target_enabled=True,
+    audit_actions_and_groups=[
+        "SUCCESSFUL_DATABASE_AUTHENTICATION_GROUP",
+        "FAILED_DATABASE_AUTHENTICATION_GROUP",
+        "BATCH_COMPLETED_GROUP",
+    ],
+    retention_days=90,
+)
+
+# Server-level security alert policy (Threat Detection / Advanced Threat Protection)
+sql.ServerSecurityAlertPolicy(
+    f"{prefix}-sql-threat",
+    resource_group_name=rg.name,
+    server_name=sql_server.name,
+    security_alert_policy_name="default",
+    state="Enabled",
+    disabled_alerts=[],
+    email_account_admins=True,
+    retention_days=90,
+)
+
+# ---------------------------------------------------------------------------
+# Private DNS Resolver — provides an inbound endpoint so on-premises clients
+# connected via ExpressRoute or VPN can resolve Azure private DNS zones.
+# Point your on-premises DNS forwarders at the inbound endpoint IP address
+# (exported as `dns_resolver_inbound_ip`) for the privatelink.* zones.
+# ---------------------------------------------------------------------------
+dns_resolver = network.DnsResolver(
+    f"{prefix}-dns-resolver",
+    dns_resolver_name=f"{prefix}-dns-resolver",
+    resource_group_name=rg.name,
+    location=rg.location,
+    virtual_network=network.SubResourceArgs(id=vnet.id),
+)
+
+dns_inbound_endpoint = network.InboundEndpoint(
+    f"{prefix}-dns-inbound",
+    dns_resolver_name=dns_resolver.name,
+    inbound_endpoint_name=f"{prefix}-dns-inbound",
+    resource_group_name=rg.name,
+    location=rg.location,
+    ip_configurations=[
+        network.InboundEndpointIPConfigurationArgs(
+            subnet=network.SubResourceArgs(id=dns_resolver_subnet.id),
+            private_ip_allocation_method="Dynamic",
+        )
+    ],
+)
+
+# ---------------------------------------------------------------------------
 # Stack Outputs
 # ---------------------------------------------------------------------------
 pulumi.export("resource_group_name", rg.name)
@@ -546,4 +933,10 @@ pulumi.export(
 pulumi.export("storage_account_name", storage_account.name)
 pulumi.export(
     "app_insights_connection_string", app_insights.connection_string
+)
+pulumi.export(
+    "dns_resolver_inbound_ip",
+    dns_inbound_endpoint.ip_configurations.apply(
+        lambda configs: configs[0].private_ip_address if configs else None
+    ),
 )
