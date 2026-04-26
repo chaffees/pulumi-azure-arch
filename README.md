@@ -1,6 +1,24 @@
-# Azure Web Application Architecture — Pulumi Program
+# Azure Web Application Architecture — Pulumi
 
-This Pulumi Python program deploys the following Azure architecture:
+A production-ready, security-hardened Azure web application stack defined as code with [Pulumi](https://www.pulumi.com/) (Python). Clone this repository, set a few config values, and `pulumi up` to get a fully private, zone-redundant, WAF-protected web application running in Azure in minutes.
+
+## What this deploys
+
+| Layer | What you get |
+|-------|--------------|
+| **Networking** | Hub VNet (10.0.0.0/16), DDoS Protection Plan, NSGs on every subnet |
+| **Ingress** | Application Gateway WAF_v2 — OWASP 3.2 Prevention, TLS 1.2+, HTTP→HTTPS redirect |
+| **Compute** | App Service (PremiumV3, zone-redundant, autoscale min 3) with VNet integration |
+| **Database** | Azure SQL (GeneralPurpose, zone-redundant, public access off, threat detection on) |
+| **Secrets** | Azure Key Vault (RBAC, soft-delete, public access off) |
+| **Storage** | Azure Storage (ZRS, public access off) |
+| **Config** | Azure App Configuration (Standard, public access off) |
+| **Private networking** | Private endpoints + Private DNS Zones for every PaaS service |
+| **On-prem DNS** | Azure Private DNS Resolver inbound endpoint for ExpressRoute / VPN clients |
+| **Observability** | Log Analytics Workspace, Application Insights, diagnostic settings, WAF metric alert |
+| **Identity** | System-assigned MI (Web App), user-assigned MI (App Gateway); least-privilege role assignments |
+
+## Architecture
 
 ```mermaid
 graph TB
@@ -95,107 +113,127 @@ graph TB
     APPGW -->|metrics| ALERT
 ```
 
-## Architecture components
-
-| Component | Details |
-|-----------|---------|
-| **Virtual Network** | 10.0.0.0/16 with DDoS Protection Plan attached |
-| **App Gateway subnet** | 10.0.1.0/24 |
-| **App Service integration subnet** | 10.0.2.0/24 (delegated to `Microsoft.Web/serverFarms`) |
-| **Private endpoint subnet** | 10.0.3.0/24 (network policies disabled) |
-| **DNS Resolver inbound subnet** | 10.0.4.0/28 (delegated to `Microsoft.Network/dnsResolvers`) |
-| **Application Gateway** | WAF_v2, zone-redundant (zones 1-2-3), OWASP 3.2 Prevention mode, HTTPS listener with KV cert, HTTP→HTTPS redirect, user-assigned managed identity |
-| **App Service Plan** | PremiumV3 P1v3, 3-instance zone-redundant; autoscale enforces minimum 3 instances |
-| **Web App** | System-assigned managed identity, VNet integration, HTTPS only |
-| **Azure SQL Database** | GeneralPurpose GP_Gen5_2, zone-redundant, public access disabled, blob auditing + Threat Detection |
-| **Azure Key Vault** | RBAC mode, soft-delete 90 days, public access disabled; stores App Gateway TLS certificate |
-| **Azure Storage** | Standard ZRS, HTTPS only, public blob access disabled |
-| **Private DNS Zones** | `privatelink.azurewebsites.net`, `privatelink.database.windows.net`, `privatelink.vaultcore.azure.net`, `privatelink.blob.core.windows.net` |
-| **Private Endpoints** | App Service, SQL Server, Key Vault, Storage Blob |
-| **Application Insights** | Workspace-based, connected to Log Analytics |
-| **Log Analytics Workspace** | PerGB2018, 30-day retention; receives diagnostic logs from App Gateway, SQL, and Key Vault |
-| **Diagnostic Settings** | App Gateway, SQL Server, Key Vault → Log Analytics (allLogs + AllMetrics) |
-| **Autoscale** | App Service Plan — minimum 3 instances, maximum 10 |
-| **Action Group** | Azure Monitor action group; add `alertEmail` config to receive e-mail notifications |
-| **WAF Alert** | Metric alert fires when WAF blocks > 10 requests in 5 minutes (severity 2) |
-| **SQL Auditing** | Server-level blob auditing routed to Azure Monitor, 90-day retention |
-| **SQL Threat Detection** | Server-level security alert policy, alerts sent to account admins |
-| **Private DNS Resolver** | Inbound endpoint in the DNS Resolver subnet for on-premises DNS forwarding |
-| **Role Assignments** | Web App → Key Vault Secrets User; Web App → Storage Blob Data Contributor; App Gateway identity → Key Vault Secrets User |
-
 ## Prerequisites
 
-- [Pulumi CLI](https://www.pulumi.com/docs/get-started/install/) ≥ 3.x
-- Python 3.9+
-- An Azure subscription with the following resource providers registered:
-  - `Microsoft.Network`
-  - `Microsoft.Web`
-  - `Microsoft.Sql`
-  - `Microsoft.KeyVault`
-  - `Microsoft.Storage`
-  - `Microsoft.Insights`
-  - `Microsoft.OperationalInsights`
+| Tool | Minimum version | Install |
+|------|----------------|---------|
+| [Pulumi CLI](https://www.pulumi.com/docs/get-started/install/) | 3.x | `brew install pulumi` / [docs](https://www.pulumi.com/docs/get-started/install/) |
+| Python | 3.9+ | [python.org](https://www.python.org/downloads/) |
+| Azure CLI | any recent | `brew install azure-cli` / [docs](https://learn.microsoft.com/cli/azure/install-azure-cli) |
+
+You also need an **Azure subscription** with the following resource providers registered (run once per subscription):
+
+```bash
+az provider register --namespace Microsoft.Network
+az provider register --namespace Microsoft.Web
+az provider register --namespace Microsoft.Sql
+az provider register --namespace Microsoft.KeyVault
+az provider register --namespace Microsoft.Storage
+az provider register --namespace Microsoft.Insights
+az provider register --namespace Microsoft.OperationalInsights
+az provider register --namespace Microsoft.AppConfiguration
+```
 
 ## Quick start
 
 ```bash
-# 1. Install dependencies
+# 1. Clone and enter the repo
+git clone <repo-url>
+cd pulumi-azure-arch
+
+# 2. Create and activate a Python virtual environment
 python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
+source venv/bin/activate          # Windows: venv\Scripts\activate
+
+# 3. Install dependencies
 pip install -r requirements.txt
 
-# 2. Log in to Azure
-az login
-pulumi login                    # or: pulumi login --local
+# 4. Authenticate
+az login                          # Azure CLI
+pulumi login                      # Pulumi (use --local for no Pulumi Cloud account)
 
-# 3. Create a stack
+# 5. Create a stack
 pulumi stack init dev
 
-# 4. Set required config
+# 6. Configure the stack
 pulumi config set azure-native:location eastus
-pulumi config set pulumi-azure-arch:location eastus   # optional, defaults to eastus
-pulumi config set pulumi-azure-arch:prefix webapp      # optional, defaults to webapp
-pulumi config set --secret pulumi-azure-arch:sqlAdminPassword <your-password>
+pulumi config set --secret pulumi-azure-arch:sqlAdminPassword <your-strong-password>
 
-# 5. Preview
+# Optional overrides (safe to leave as defaults)
+# pulumi config set pulumi-azure-arch:location eastus
+# pulumi config set pulumi-azure-arch:prefix webapp
+# pulumi config set pulumi-azure-arch:sqlAdminLogin sqladmin
+# pulumi config set pulumi-azure-arch:alertEmail you@example.com
+
+# 7. Preview what will be created (~62 resources)
 pulumi preview
 
-# 6. Deploy
+# 8. Deploy
 pulumi up
 ```
 
-## Configuration
+Deployment takes approximately **10–15 minutes** for the first run (Application Gateway provisioning is the slowest step).
+
+## Configuration reference
 
 | Key | Required | Default | Description |
 |-----|----------|---------|-------------|
-| `location` | No | `eastus` | Azure region |
-| `prefix` | No | `webapp` | Resource name prefix (keep short, ≤ 10 chars) |
-| `sqlAdminLogin` | No | `sqladmin` | SQL Server administrator login |
-| `sqlAdminPassword` | **Yes** | — | SQL Server administrator password (stored as secret) |
-| `alertEmail` | No | _(none)_ | E-mail address for WAF blocked-request alert notifications |
+| `azure-native:location` | **Yes** | — | Azure region for all resources (e.g. `eastus`, `westeurope`) |
+| `location` | No | `eastus` | Same region, Pulumi-program side; only needed if different from above |
+| `prefix` | No | `webapp` | Short prefix for all resource names — keep to ≤ 10 lowercase chars |
+| `sqlAdminLogin` | No | `sqladmin` | SQL Server administrator username |
+| `sqlAdminPassword` | **Yes** | — | SQL Server administrator password (stored encrypted as a Pulumi secret) |
+| `alertEmail` | No | _(empty)_ | Email address to receive WAF blocked-request notifications |
 
-> **Note:** The `prefix` is used as part of all resource names.  
-> The storage account name is `{prefix}stor` (max 24 chars, lowercase alphanumeric only — adjust if your prefix is long).  
-> The Key Vault name is `{prefix}-kv` (max 24 chars).
+> **Naming constraints:** The storage account is named `{prefix}stor` and the Key Vault `{prefix}-kv`. Both have Azure-imposed character limits (24 chars max, lowercase alphanumeric for storage). Keep your prefix short.
 
 ## Stack outputs
+
+After `pulumi up` completes, the following values are printed and can be retrieved with `pulumi stack output <name>`:
 
 | Output | Description |
 |--------|-------------|
 | `resource_group_name` | Name of the created resource group |
 | `vnet_name` | Name of the virtual network |
-| `application_gateway_public_ip` | Public IP address of the Application Gateway |
-| `web_app_default_hostname` | Default hostname of the App Service |
-| `sql_server_fqdn` | Fully-qualified domain name of the SQL Server |
-| `key_vault_uri` | URI of the Key Vault |
-| `storage_account_name` | Name of the Storage Account |
-| `app_insights_connection_string` | Application Insights connection string |
-| `dns_resolver_inbound_ip` | Private IP address of the DNS Resolver inbound endpoint — configure on-premises DNS forwarders to send `privatelink.*` queries to this address |
+| `application_gateway_public_ip` | Public IP to point your DNS A record at |
+| `web_app_default_hostname` | App Service default hostname (used internally) |
+| `sql_server_fqdn` | SQL Server fully-qualified domain name |
+| `key_vault_uri` | Key Vault URI |
+| `storage_account_name` | Storage account name |
+| `app_config_endpoint` | App Configuration endpoint |
+| `app_insights_connection_string` | Application Insights connection string — add to your app's environment |
+| `dns_resolver_inbound_ip` | Private IP of the DNS Resolver inbound endpoint (see On-premises DNS below) |
+
+## Security highlights
+
+- **No public endpoints** — all PaaS services (App Service, SQL, Key Vault, Storage, App Configuration) are reachable only via private endpoints inside the VNet.
+- **WAF in Prevention mode** — OWASP 3.2 ruleset blocks malicious requests before they reach the app.
+- **TLS 1.2+ enforced** — `AppGwSslPolicy20220101` on the Application Gateway removes weak cipher suites and older protocol versions.
+- **NSGs on every subnet** — the App Gateway subnet allows only necessary inbound traffic; all other subnets deny inbound internet traffic.
+- **Least-privilege role assignments** — managed identities are granted only the specific roles they need (Secrets User, Blob Contributor, App Config Data Reader).
+- **DDoS Protection Plan** — network-layer protection attached to the VNet.
+- **SQL Threat Detection** — alerts on suspicious database activity.
 
 ## Notes
 
 ### TLS certificate
-The program creates a **self-signed** certificate in Key Vault for the Application Gateway HTTPS listener. For internet-facing deployments, replace it with a CA-signed certificate (e.g. from Let's Encrypt, DigiCert, or your internal PKI) by importing the certificate into the same Key Vault and updating the `certificate_name` reference.
+
+The program generates a **self-signed** certificate and stores it in Key Vault for the Application Gateway HTTPS listener. This is sufficient for testing and internal use. For a public-facing deployment, import a CA-signed certificate (e.g. from Let's Encrypt, DigiCert, or your internal PKI) into the same Key Vault and update the `certificate_name` reference in `__main__.py`.
 
 ### On-premises DNS resolution
-Configure your on-premises DNS servers or forwarders to forward queries for the `privatelink.*` zones to the **DNS Resolver inbound endpoint** private IP address. This enables on-premises hosts connected via ExpressRoute or VPN to resolve private endpoint hostnames without a custom DNS solution inside Azure.
+
+After deploying, retrieve the inbound endpoint IP:
+
+```bash
+pulumi stack output dns_resolver_inbound_ip
+```
+
+Configure your on-premises DNS servers to **forward all `privatelink.*` queries** to this IP address. This allows hosts connected via ExpressRoute or Site-to-Site VPN to resolve private endpoint hostnames without needing a custom DNS solution inside Azure.
+
+### Destroying the stack
+
+```bash
+pulumi destroy
+```
+
+> **Note:** The Key Vault has soft-delete enabled (90-day retention). If you destroy and redeploy with the same prefix, the vault name will conflict with the soft-deleted instance. Either purge it first (`az keyvault purge --name <name>`) or change the `prefix` config value.
