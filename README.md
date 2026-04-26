@@ -2,14 +2,97 @@
 
 This Pulumi Python program deploys the following Azure architecture:
 
-```
-User → HTTPS (443) → Application Gateway (WAF_v2) → App Service private endpoint
-     → HTTP  (80)  → permanent redirect to HTTPS         → App Service (zone 1 / 2 / 3)
-                                                                ↓ VNet integration
-                                                          → SQL private endpoint → Azure SQL Database
-                                                          → KV  private endpoint → Azure Key Vault
-                                                          → Blob private endpoint → Azure Storage
-On-premises (via ExpressRoute / VPN) → DNS Resolver inbound endpoint → Private DNS Zones
+```mermaid
+graph TB
+    subgraph Internet["Internet / Public"]
+        USER([User / Browser])
+    end
+
+    subgraph OnPrem["On-Premises"]
+        CORP([Corp DNS Clients])
+    end
+
+    subgraph Azure["Azure — Resource Group"]
+
+        subgraph VNet["Virtual Network  10.0.0.0/16"]
+
+            subgraph AppGWSub["App Gateway Subnet  10.0.1.0/24 — NSG: allow 80/443, GatewayManager, AzureLB"]
+                APPGW["Application Gateway WAF_v2\n• WAF Policy OWASP 3.2 Prevention\n• SSL Policy AppGwSslPolicy20220101\n• HTTP → HTTPS redirect\n• TLS cert from Key Vault"]
+            end
+
+            subgraph IntSub["Integration Subnet  10.0.2.0/24 — NSG: deny internet inbound"]
+                VNETINT["VNet Integration\n(delegated to Web/serverFarms)"]
+            end
+
+            subgraph PESub["Private Endpoint Subnet  10.0.3.0/24 — NSG: deny internet inbound"]
+                PE_APP["PE: App Service"]
+                PE_SQL["PE: SQL"]
+                PE_KV["PE: Key Vault"]
+                PE_STG["PE: Storage"]
+                PE_CFG["PE: App Config"]
+            end
+
+            subgraph DNSSub["DNS Resolver Subnet  10.0.4.0/28 — NSG: deny internet inbound"]
+                RESOLVER["Azure DNS Resolver\nInbound Endpoint"]
+            end
+
+        end
+
+        DDOS["DDoS Protection Plan"]
+        APPSVC["App Service\nPremiumV3 P1v3, zone-redundant\nSystem-assigned MI · Autoscale min=3"]
+        SQL["Azure SQL\nGeneralPurpose, zone-redundant\nAudit → Monitor · Threat Detection"]
+        KV["Azure Key Vault\nRBAC · soft-delete\nTLS cert stored here"]
+        STG["Azure Storage\nZRS · public disabled"]
+        CFG["Azure App Configuration\nStandard SKU · public disabled"]
+
+        subgraph DNS["Private DNS Zones"]
+            DNS_APP["privatelink.azurewebsites.net"]
+            DNS_SQL["privatelink.database.windows.net"]
+            DNS_KV["privatelink.vaultcore.azure.net"]
+            DNS_STG["privatelink.blob.core.windows.net"]
+            DNS_CFG["privatelink.azconfig.io"]
+        end
+
+        subgraph Monitoring["Monitoring"]
+            LAW["Log Analytics Workspace"]
+            AI["Application Insights"]
+            ALERT["Monitor Action Group\n+ WAF Metric Alert"]
+        end
+
+    end
+
+    USER -->|HTTPS| APPGW
+    CORP -->|DNS queries| RESOLVER
+    DDOS -.->|protects| VNet
+
+    APPGW -->|routes traffic| VNETINT
+    VNETINT --- APPSVC
+
+    APPSVC -->|private endpoint| PE_APP
+    APPSVC -->|private endpoint| PE_SQL
+    APPSVC -->|private endpoint| PE_KV
+    APPSVC -->|private endpoint| PE_STG
+    APPSVC -->|private endpoint| PE_CFG
+    APPGW -->|cert lookup| PE_KV
+
+    PE_APP --- DNS_APP
+    PE_SQL --- DNS_SQL
+    PE_KV --- DNS_KV
+    PE_STG --- DNS_STG
+    PE_CFG --- DNS_CFG
+
+    DNS_APP -.->|resolves to| APPSVC
+    DNS_SQL -.->|resolves to| SQL
+    DNS_KV -.->|resolves to| KV
+    DNS_STG -.->|resolves to| STG
+    DNS_CFG -.->|resolves to| CFG
+
+    AI -->|workspace-based| LAW
+    APPGW -->|diag logs| LAW
+    SQL -->|audit logs| LAW
+    KV -->|diag logs| LAW
+    APPSVC -->|app telemetry| AI
+    APPGW -->|metrics| ALERT
 ```
 
 ## Architecture components
