@@ -7,7 +7,15 @@ Implements the following components:
     • Private endpoint subnet
     • DNS Resolver inbound subnet (delegated to Microsoft.Network/dnsResolvers)
 - DDoS Protection Plan (attached to the VNet)
+- Network Security Groups on every subnet:
+    • App Gateway subnet: allow 80/443 inbound, GatewayManager, AzureLoadBalancer
+    • Integration, private-endpoint, and DNS-resolver subnets: deny internet inbound
 - Azure Application Gateway (WAF_v2) with WAF Policy (OWASP 3.2, Prevention)
+    • SSL policy: AppGwSslPolicy20220101 (TLS 1.2+, modern cipher suites
+    • App Gateway subnet: allow 80/443 inbound, GatewayManager, AzureLoadBalancer
+    • Integration, private-endpoint, and DNS-resolver subnets: deny internet inbound
+- Azure Application Gateway (WAF_v2) with WAF Policy (OWASP 3.2, Prevention)
+    • SSL policy: AppGwSslPolicy20220101 (TLS 1.2+, modern cipher suites)
     • HTTPS listener with a self-signed TLS certificate stored in Key Vault
       (replace with a CA-signed cert for production)
     • Permanent HTTP → HTTPS redirect
@@ -98,9 +106,142 @@ vnet = network.VirtualNetwork(
     address_space=network.AddressSpaceArgs(
         address_prefixes=["10.0.0.0/16"],
     ),
-    enable_ddos_protection=True,
-    ddos_protection_plan=network.SubResourceArgs(id=ddos_plan.id),
+  ---------------------------------------------------------------------------
+# Network Security Groups
+# ---------------------------------------------------------------------------
+
+# App Gateway subnet NSG — Azure requires these specific rules for WAF_v2:
+#   • Inbound 80/443 from Internet (user traffic)
+#   • Inbound 65200-65535 from GatewayManager (health-probe infrastructure)
+#   • Inbound from AzureLoadBalancer (internal health probes)
+nsg_appgw = network.NetworkSecurityGroup(
+    f"{prefix}-nsg-appgw",
+    resource_group_name=rg.name,
+    location=rg.location,
+    security_rules=[
+        network.SecurityRuleArgs(
+            name="allow-http-inbound",
+            priority=100,
+            direction="Inbound",
+            access="Allow",
+            protocol="Tcp",
+            source_port_range="*",
+            destination_port_range="80",
+            source_address_prefix="Internet",
+            destination_address_prefix="*",
+        ),
+        network.SecurityRuleArgs(
+            name="allow-https-inbound",
+            priority=110,
+            direction="Inbound",
+            access="Allow",
+            protocol="Tcp",
+            source_port_range="*",
+            destination_port_range="443",
+            source_address_prefix="Internet",
+            destination_address_prefix="*",
+        ),
+        network.SecurityRuleArgs(
+            name="allow-gateway-manager",
+            priority=120,
+            direction="Inbound",
+            access="Allow",
+            protocol="Tcp",
+            source_port_range="*",
+            destination_port_range="65200-65535",
+            source_address_prefix="GatewayManager",
+            destination_address_prefix="*",
+        ),
+        network.SecurityRuleArgs(
+            name="allow-azure-load-balancer",
+            priority=130,
+            direction="Inbound",
+            access="Allow",
+            protocol="*",
+            source_port_range="*",
+            destination_port_range="*",
+            source_address_prefix="AzureLoadBalancer",
+            destination_address_prefix="*",
+        ),
+        network.SecurityRuleArgs(
+            name="deny-internet-inbound",
+            priority=4096,
+            direction="Inbound",
+            access="Deny",
+            protocol="*",
+            source_port_range="*",
+            destination_port_range="*",
+            source_address_prefix="Internet",
+            destination_address_prefix="*",
+        ),
+    ],
 )
+
+# Integration subnet NSG — deny all inbound internet traffic;
+# outbound is unrestricted (App Service controls its own egress via VNet routing)
+nsg_integration = network.NetworkSecurityGroup(
+    f"{prefix}-nsg-integration",
+    resource_group_name=rg.name,
+    location=rg.location,
+    security_rules=[
+        network.SecurityRuleArgs(
+            name="deny-internet-inbound",
+            priority=4096,
+            direction="Inbound",
+            access="Deny",
+            protocol="*",
+            source_port_range="*",
+            destination_port_range="*",
+            source_address_prefix="Internet",
+            destination_address_prefix="*",
+        ),
+    ],
+)
+
+# Private endpoint subnet NSG — deny all inbound internet traffic
+nsg_pe = network.NetworkSecurityGroup(
+    f"{prefix}-nsg-pe",
+    resource_group_name=rg.name,
+    location=rg.location,
+    security_rules=[
+        network.SecurityRuleArgs(
+            name="deny-internet-inbound",
+            priority=4096,
+            direction="Inbound",
+            access="Deny",
+            protocol="*",
+            source_port_range="*",
+            destination_port_range="*",
+            source_address_prefix="Internet",
+            destination_address_prefix="*",
+        ),
+    ],
+)
+
+# DNS Resolver inbound subnet NSG — deny all inbound internet traffic;
+# only on-premises forwarders (via ExpressRoute/VPN) should reach this subnet
+nsg_dns_resolver = network.NetworkSecurityGroup(
+    f"{prefix}-nsg-dns-resolver",
+    resource_group_name=rg.name,
+    location=rg.location,
+    security_rules=[
+        network.SecurityRuleArgs(
+            name="deny-internet-inbound",
+            priority=4096,
+            direction="Inbound",
+            access="Deny",
+            protocol="*",
+            source_port_range="*",
+            destination_port_range="*",
+            source_address_prefix="Internet",
+            destination_address_prefix="*",
+        ),
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# Subnets (created after NSGs so associations can be set inline)
+# ---------------------------------------------------------------------------
 
 # Application Gateway subnet
 appgw_subnet = network.Subnet(
@@ -108,6 +249,7 @@ appgw_subnet = network.Subnet(
     resource_group_name=rg.name,
     virtual_network_name=vnet.name,
     address_prefix="10.0.1.0/24",
+    network_security_group=network.SubResourceArgs(id=nsg_appgw.id),
 )
 
 # App Service VNet-integration subnet — must be delegated
@@ -122,6 +264,7 @@ integration_subnet = network.Subnet(
             service_name="Microsoft.Web/serverFarms",
         )
     ],
+    network_security_group=network.SubResourceArgs(id=nsg_integration.id),
     opts=pulumi.ResourceOptions(depends_on=[appgw_subnet]),
 )
 
@@ -132,6 +275,7 @@ private_endpoint_subnet = network.Subnet(
     virtual_network_name=vnet.name,
     address_prefix="10.0.3.0/24",
     private_endpoint_network_policies="Disabled",
+    network_security_group=network.SubResourceArgs(id=nsg_pe.id),
     opts=pulumi.ResourceOptions(depends_on=[integration_subnet]),
 )
 
@@ -147,6 +291,152 @@ dns_resolver_subnet = network.Subnet(
             service_name="Microsoft.Network/dnsResolvers",
         )
     ],
+    network_security_group=network.SubResourceArgs(id=nsg_dns_resolver.id)       protocol="Tcp",
+            source_port_range="*",
+            destination_port_range="65200-65535",
+            source_address_prefix="GatewayManager",
+            destination_address_prefix="*",
+        ),
+        network.SecurityRuleArgs(
+            name="allow-azure-load-balancer",
+            priority=130,
+            direction="Inbound",
+            access="Allow",
+            protocol="*",
+            source_port_range="*",
+            destination_port_range="*",
+            source_address_prefix="AzureLoadBalancer",
+            destination_address_prefix="*",
+        ),
+        network.SecurityRuleArgs(
+            name="deny-internet-inbound",
+            priority=4096,
+            direction="Inbound",
+            access="Deny",
+            protocol="*",
+            source_port_range="*",
+            destination_port_range="*",
+            source_address_prefix="Internet",
+            destination_address_prefix="*",
+        ),
+    ],
+)
+
+# Integration subnet NSG — deny all inbound internet traffic;
+# outbound is unrestricted (App Service controls its own egress via VNet routing)
+nsg_integration = network.NetworkSecurityGroup(
+    f"{prefix}-nsg-integration",
+    resource_group_name=rg.name,
+    location=rg.location,
+    security_rules=[
+        network.SecurityRuleArgs(
+            name="deny-internet-inbound",
+            priority=4096,
+            direction="Inbound",
+            access="Deny",
+            protocol="*",
+            source_port_range="*",
+            destination_port_range="*",
+            source_address_prefix="Internet",
+            destination_address_prefix="*",
+        ),
+    ],
+)
+
+# Private endpoint subnet NSG — deny all inbound internet traffic
+nsg_pe = network.NetworkSecurityGroup(
+    f"{prefix}-nsg-pe",
+    resource_group_name=rg.name,
+    location=rg.location,
+    security_rules=[
+        network.SecurityRuleArgs(
+            name="deny-internet-inbound",
+            priority=4096,
+            direction="Inbound",
+            access="Deny",
+            protocol="*",
+            source_port_range="*",
+            destination_port_range="*",
+            source_address_prefix="Internet",
+            destination_address_prefix="*",
+        ),
+    ],
+)
+
+# DNS Resolver inbound subnet NSG — deny all inbound internet traffic;
+# only on-premises forwarders (via ExpressRoute/VPN) should reach this subnet
+nsg_dns_resolver = network.NetworkSecurityGroup(
+    f"{prefix}-nsg-dns-resolver",
+    resource_group_name=rg.name,
+    location=rg.location,
+    security_rules=[
+        network.SecurityRuleArgs(
+            name="deny-internet-inbound",
+            priority=4096,
+            direction="Inbound",
+            access="Deny",
+            protocol="*",
+            source_port_range="*",
+            destination_port_range="*",
+            source_address_prefix="Internet",
+            destination_address_prefix="*",
+        ),
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# Subnets (created after NSGs so associations can be set inline)
+# ---------------------------------------------------------------------------
+
+# Application Gateway subnet
+appgw_subnet = network.Subnet(
+    f"{prefix}-appgw-subnet",
+    resource_group_name=rg.name,
+    virtual_network_name=vnet.name,
+    address_prefix="10.0.1.0/24",
+    network_security_group=network.SubResourceArgs(id=nsg_appgw.id),
+)
+
+# App Service VNet-integration subnet — must be delegated
+integration_subnet = network.Subnet(
+    f"{prefix}-integration-subnet",
+    resource_group_name=rg.name,
+    virtual_network_name=vnet.name,
+    address_prefix="10.0.2.0/24",
+    delegations=[
+        network.DelegationArgs(
+            name="app-service-delegation",
+            service_name="Microsoft.Web/serverFarms",
+        )
+    ],
+    network_security_group=network.SubResourceArgs(id=nsg_integration.id),
+    opts=pulumi.ResourceOptions(depends_on=[appgw_subnet]),
+)
+
+# Private endpoint subnet — network policies must be disabled
+private_endpoint_subnet = network.Subnet(
+    f"{prefix}-pe-subnet",
+    resource_group_name=rg.name,
+    virtual_network_name=vnet.name,
+    address_prefix="10.0.3.0/24",
+    private_endpoint_network_policies="Disabled",
+    network_security_group=network.SubResourceArgs(id=nsg_pe.id),
+    opts=pulumi.ResourceOptions(depends_on=[integration_subnet]),
+)
+
+# DNS Resolver inbound subnet — delegated to Microsoft.Network/dnsResolvers
+dns_resolver_subnet = network.Subnet(
+    f"{prefix}-dns-resolver-subnet",
+    resource_group_name=rg.name,
+    virtual_network_name=vnet.name,
+    address_prefix="10.0.4.0/28",
+    delegations=[
+        network.DelegationArgs(
+            name="dns-resolver-delegation",
+            service_name="Microsoft.Network/dnsResolvers",
+        )
+    ],
+    network_security_group=network.SubResourceArgs(id=nsg_dns_resolver.id),
     opts=pulumi.ResourceOptions(depends_on=[private_endpoint_subnet]),
 )
 
@@ -407,6 +697,11 @@ app_gateway = network.ApplicationGateway(
             name="appgw-frontend-ip",
             public_ip_address=network.SubResourceArgs(id=appgw_pip.id),
         )
+    # Enforce TLS 1.2+ with a modern cipher suite set (no RC4, no TLS 1.0/1.1)
+    ssl_policy=network.ApplicationGatewaySslPolicyArgs(
+        policy_type="Predefined",
+        policy_name="AppGwSslPolicy20220101",
+    ),
     ],
     frontend_ports=[
         network.ApplicationGatewayFrontendPortArgs(name="http-port", port=80),
@@ -552,6 +847,11 @@ app_gateway = network.ApplicationGateway(
     ],
     firewall_policy=network.SubResourceArgs(id=waf_policy.id),
     enable_http2=True,
+    # Enforce TLS 1.2+ with a modern cipher suite set (no RC4, no TLS 1.0/1.1)
+    ssl_policy=network.ApplicationGatewaySslPolicyArgs(
+        policy_type="Predefined",
+        policy_name="AppGwSslPolicy20220101",
+    ),
 )
 
 # ---------------------------------------------------------------------------
