@@ -22,8 +22,10 @@ Implements the following components:
 - Azure Key Vault (RBAC-based, soft-delete, public access disabled)
     • Self-signed TLS certificate for the Application Gateway HTTPS listener
 - Azure Storage Account (ZRS, public access disabled)
+- Azure App Configuration (Standard SKU, public access disabled)
+    • App Configuration Data Reader role for the Web App managed identity
 - Private DNS Zones for each service, linked to the VNet
-- Private Endpoints for App Service, SQL, Key Vault, and Storage
+- Private Endpoints for App Service, SQL, Key Vault, Storage, and App Configuration
 - Log Analytics Workspace + Application Insights (workspace-based)
     • Diagnostic settings on App Gateway, SQL Server, and Key Vault
 - Azure Monitor Action Group + WAF Blocked Requests metric alert
@@ -39,7 +41,9 @@ import pulumi
 import pulumi_tls as tls
 from pulumi_azure_native import (
     applicationinsights,
+    appconfiguration,
     authorization,
+    dnsresolver,
     keyvault,
     managedidentity,
     monitor,
@@ -601,6 +605,20 @@ storage_account = storage.StorageAccount(
 )
 
 # ---------------------------------------------------------------------------
+# Azure App Configuration (Standard SKU, public network access disabled)
+# ---------------------------------------------------------------------------
+app_config = appconfiguration.ConfigurationStore(
+    f"{prefix}-appconfig",
+    config_store_name=f"{prefix}-appconfig",
+    resource_group_name=rg.name,
+    location=rg.location,
+    sku=appconfiguration.SkuArgs(name="Standard"),
+    public_network_access="Disabled",
+    disable_local_auth=True,
+    soft_delete_retention_in_days=7,
+)
+
+# ---------------------------------------------------------------------------
 # Private DNS Zones + VNet Links
 # ---------------------------------------------------------------------------
 _dns_zone_names: dict[str, str] = {
@@ -608,6 +626,7 @@ _dns_zone_names: dict[str, str] = {
     "sql": "privatelink.database.windows.net",
     "keyvault": "privatelink.vaultcore.azure.net",
     "blob": "privatelink.blob.core.windows.net",
+    "appconfig": "privatelink.azconfig.io",
 }
 
 _private_dns_zones: dict[str, privatedns.PrivateZone] = {}
@@ -701,6 +720,13 @@ _create_private_endpoint(
     _private_dns_zones["blob"],
 )
 
+_create_private_endpoint(
+    "appconfig",
+    app_config.id,
+    "configurationStores",
+    _private_dns_zones["appconfig"],
+)
+
 # ---------------------------------------------------------------------------
 # Role Assignments — grant the Web App's managed identity access to
 # Key Vault secrets and Storage blobs
@@ -728,6 +754,19 @@ authorization.RoleAssignment(
         f"/subscriptions/{subscription_id}"
         "/providers/Microsoft.Authorization/roleDefinitions"
         "/ba92f5b4-2d11-453d-a403-e96b0029c9fe"
+    ),
+    principal_id=_principal_id,
+    principal_type="ServicePrincipal",
+)
+
+# App Configuration Data Reader (516239f1-63e1-4d78-a4de-a74fb236a071)
+authorization.RoleAssignment(
+    f"{prefix}-appconfig-data-reader",
+    scope=app_config.id,
+    role_definition_id=(
+        f"/subscriptions/{subscription_id}"
+        "/providers/Microsoft.Authorization/roleDefinitions"
+        "/516239f1-63e1-4d78-a4de-a74fb236a071"
     ),
     principal_id=_principal_id,
     principal_type="ServicePrincipal",
@@ -920,23 +959,23 @@ sql.ServerSecurityAlertPolicy(
 # Point your on-premises DNS forwarders at the inbound endpoint IP address
 # (exported as `dns_resolver_inbound_ip`) for the privatelink.* zones.
 # ---------------------------------------------------------------------------
-dns_resolver = network.DnsResolver(
+dns_resolver = dnsresolver.DnsResolver(
     f"{prefix}-dns-resolver",
     dns_resolver_name=f"{prefix}-dns-resolver",
     resource_group_name=rg.name,
     location=rg.location,
-    virtual_network=network.SubResourceArgs(id=vnet.id),
+    virtual_network=dnsresolver.SubResourceArgs(id=vnet.id),
 )
 
-dns_inbound_endpoint = network.InboundEndpoint(
+dns_inbound_endpoint = dnsresolver.InboundEndpoint(
     f"{prefix}-dns-inbound",
     dns_resolver_name=dns_resolver.name,
     inbound_endpoint_name=f"{prefix}-dns-inbound",
     resource_group_name=rg.name,
     location=rg.location,
     ip_configurations=[
-        network.InboundEndpointIPConfigurationArgs(
-            subnet=network.SubResourceArgs(id=dns_resolver_subnet.id),
+        dnsresolver.IpConfigurationArgs(
+            subnet=dnsresolver.SubResourceArgs(id=dns_resolver_subnet.id),
             private_ip_allocation_method="Dynamic",
         )
     ],
@@ -955,6 +994,7 @@ pulumi.export(
     key_vault.properties.apply(lambda p: p.vault_uri),
 )
 pulumi.export("storage_account_name", storage_account.name)
+pulumi.export("app_config_endpoint", app_config.endpoint)
 pulumi.export(
     "app_insights_connection_string", app_insights.connection_string
 )
