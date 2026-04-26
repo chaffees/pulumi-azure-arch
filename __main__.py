@@ -45,6 +45,7 @@ from pulumi_azure_native import (
     monitor,
     network,
     operationalinsights,
+    privatedns,
     resources,
     sql,
     storage,
@@ -595,7 +596,7 @@ storage_account = storage.StorageAccount(
     allow_blob_public_access=False,
     network_rule_set=storage.NetworkRuleSetArgs(
         default_action="Deny",
-        bypass=["AzureServices"],
+        bypass="AzureServices",
     ),
 )
 
@@ -609,10 +610,10 @@ _dns_zone_names: dict[str, str] = {
     "blob": "privatelink.blob.core.windows.net",
 }
 
-_private_dns_zones: dict[str, network.PrivateDnsZone] = {}
+_private_dns_zones: dict[str, privatedns.PrivateZone] = {}
 
 for _key, _zone_name in _dns_zone_names.items():
-    _dns_zone = network.PrivateDnsZone(
+    _dns_zone = privatedns.PrivateZone(
         f"{prefix}-dns-{_key}",
         resource_group_name=rg.name,
         location="Global",
@@ -621,7 +622,7 @@ for _key, _zone_name in _dns_zone_names.items():
     _private_dns_zones[_key] = _dns_zone
 
     # Link each zone to the VNet so name resolution is automatic inside the VNet
-    network.VirtualNetworkLink(
+    privatedns.VirtualNetworkLink(
         f"{prefix}-dns-link-{_key}",
         resource_group_name=rg.name,
         private_zone_name=_dns_zone.name,
@@ -640,7 +641,7 @@ def _create_private_endpoint(
     name: str,
     resource_id: pulumi.Output,
     subresource: str,
-    dns_zone: network.PrivateDnsZone,
+    dns_zone: privatedns.PrivateZone,
 ) -> network.PrivateEndpoint:
     """Create a private endpoint and attach a Private DNS Zone Group to it."""
     pe = network.PrivateEndpoint(
