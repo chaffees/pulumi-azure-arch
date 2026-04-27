@@ -538,6 +538,7 @@ kv_cert = keyvault.Secret(
         ).apply(lambda args: _pkcs12_b64(args[0], args[1])),
         content_type="application/x-pkcs12",
     ),
+    tags={**common_tags, "Component": "KeyVaultSecret-TLSCert", "Tier": "Security"},
 )
 
 # Versionless secret URL — the App Gateway always fetches the latest version,
