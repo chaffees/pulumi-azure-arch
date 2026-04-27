@@ -80,11 +80,34 @@ subscription_id: str = client_config.subscription_id
 tenant_id: str = client_config.tenant_id
 
 # ---------------------------------------------------------------------------
+# Tagging Standard
+# ---------------------------------------------------------------------------
+environment: str = config.get("environment") or "dev"
+
+# Common tags applied to every taggable resource.
+# Cloudcraft reads these tags to group, label, and filter resources when
+# building architecture diagrams of your Azure environment:
+#   - Application: groups all resources that belong to this application
+#   - Component:   describes the specific role of a resource (set per-resource)
+#   - Environment: separates dev / staging / prod deployments
+#   - ManagedBy:   identifies Pulumi as the IaC tool that owns these resources
+#   - Project:     links resources back to this Pulumi project repository
+#   - Tier:        architectural layer (Networking / Security / Compute /
+#                  Data / Monitoring / Identity / Management)
+common_tags: dict[str, str] = {
+    "Application": prefix,
+    "Environment": environment,
+    "ManagedBy": "pulumi",
+    "Project": "pulumi-azure-arch",
+}
+
+# ---------------------------------------------------------------------------
 # Resource Group
 # ---------------------------------------------------------------------------
 rg = resources.ResourceGroup(
     f"{prefix}-rg",
     location=location,
+    tags={**common_tags, "Component": "ResourceGroup", "Tier": "Management"},
 )
 
 # ---------------------------------------------------------------------------
@@ -94,6 +117,7 @@ ddos_plan = network.DdosProtectionPlan(
     f"{prefix}-ddos",
     resource_group_name=rg.name,
     location=rg.location,
+    tags={**common_tags, "Component": "DDoSProtection", "Tier": "Security"},
 )
 
 # ---------------------------------------------------------------------------
@@ -106,6 +130,7 @@ vnet = network.VirtualNetwork(
     address_space=network.AddressSpaceArgs(
         address_prefixes=["10.0.0.0/16"],
     ),
+    tags={**common_tags, "Component": "VirtualNetwork", "Tier": "Networking"},
 )
 
 # ---------------------------------------------------------------------------
@@ -177,6 +202,7 @@ nsg_appgw = network.NetworkSecurityGroup(
             destination_address_prefix="*",
         ),
     ],
+    tags={**common_tags, "Component": "NSG-AppGateway", "Tier": "Security"},
 )
 
 # Integration subnet NSG — deny all inbound internet traffic;
@@ -198,6 +224,7 @@ nsg_integration = network.NetworkSecurityGroup(
             destination_address_prefix="*",
         ),
     ],
+    tags={**common_tags, "Component": "NSG-AppServiceIntegration", "Tier": "Security"},
 )
 
 # Private endpoint subnet NSG — deny all inbound internet traffic
@@ -218,6 +245,7 @@ nsg_pe = network.NetworkSecurityGroup(
             destination_address_prefix="*",
         ),
     ],
+    tags={**common_tags, "Component": "NSG-PrivateEndpoint", "Tier": "Security"},
 )
 
 # DNS Resolver inbound subnet NSG — deny all inbound internet traffic;
@@ -239,6 +267,7 @@ nsg_dns_resolver = network.NetworkSecurityGroup(
             destination_address_prefix="*",
         ),
     ],
+    tags={**common_tags, "Component": "NSG-DNSResolver", "Tier": "Security"},
 )
 
 # ---------------------------------------------------------------------------
@@ -306,6 +335,7 @@ log_workspace = operationalinsights.Workspace(
     location=rg.location,
     sku=operationalinsights.WorkspaceSkuArgs(name="PerGB2018"),
     retention_in_days=30,
+    tags={**common_tags, "Component": "LogAnalyticsWorkspace", "Tier": "Monitoring"},
 )
 
 app_insights = applicationinsights.Component(
@@ -315,6 +345,7 @@ app_insights = applicationinsights.Component(
     application_type="web",
     kind="web",
     workspace_resource_id=log_workspace.id,
+    tags={**common_tags, "Component": "ApplicationInsights", "Tier": "Monitoring"},
 )
 
 # ---------------------------------------------------------------------------
@@ -332,6 +363,7 @@ app_service_plan = web.AppServicePlan(
         capacity=3,
     ),
     zone_redundant=True,
+    tags={**common_tags, "Component": "AppServicePlan", "Tier": "Compute"},
 )
 
 web_app = web.WebApp(
@@ -362,6 +394,7 @@ web_app = web.WebApp(
     ),
     # VNet integration: outbound traffic leaves via the integration subnet
     virtual_network_subnet_id=integration_subnet.id,
+    tags={**common_tags, "Component": "WebApp", "Tier": "Compute"},
 )
 
 # ---------------------------------------------------------------------------
@@ -373,6 +406,7 @@ appgw_identity = managedidentity.UserAssignedIdentity(
     f"{prefix}-appgw-identity",
     resource_group_name=rg.name,
     location=rg.location,
+    tags={**common_tags, "Component": "ManagedIdentity-AppGateway", "Tier": "Identity"},
 )
 
 # ---------------------------------------------------------------------------
@@ -395,6 +429,7 @@ key_vault = keyvault.Vault(
             bypass="AzureServices",
         ),
     ),
+    tags={**common_tags, "Component": "KeyVault", "Tier": "Security"},
 )
 
 # Grant the App Gateway managed identity read access to Key Vault secrets so
@@ -488,6 +523,7 @@ appgw_pip = network.PublicIPAddress(
     sku=network.PublicIPAddressSkuArgs(name="Standard"),
     public_ip_allocation_method="Static",
     zones=["1", "2", "3"],
+    tags={**common_tags, "Component": "PublicIP-AppGateway", "Tier": "Networking"},
 )
 
 waf_policy = network.WebApplicationFirewallPolicy(
@@ -509,6 +545,7 @@ waf_policy = network.WebApplicationFirewallPolicy(
             )
         ]
     ),
+    tags={**common_tags, "Component": "WAFPolicy", "Tier": "Security"},
 )
 
 # Application Gateway internal sub-resource IDs must be full ARM IDs.
@@ -704,6 +741,7 @@ app_gateway = network.ApplicationGateway(
         policy_type="Predefined",
         policy_name="AppGwSslPolicy20220101",
     ),
+    tags={**common_tags, "Component": "ApplicationGateway", "Tier": "Networking"},
 )
 
 # ---------------------------------------------------------------------------
@@ -719,6 +757,7 @@ sql_server = sql.Server(
     # Disable public endpoint — all access is through the private endpoint
     public_network_access="Disabled",
     identity=sql.ResourceIdentityArgs(type="SystemAssigned"),
+    tags={**common_tags, "Component": "SQLServer", "Tier": "Data"},
 )
 
 # Zone-redundant database (GeneralPurpose, Gen5, 2 vCores).
@@ -734,6 +773,7 @@ sql_database = sql.Database(
         tier="GeneralPurpose",
     ),
     zone_redundant=True,
+    tags={**common_tags, "Component": "SQLDatabase", "Tier": "Data"},
 )
 
 # ---------------------------------------------------------------------------
@@ -754,6 +794,7 @@ storage_account = storage.StorageAccount(
         default_action="Deny",
         bypass="AzureServices",
     ),
+    tags={**common_tags, "Component": "StorageAccount", "Tier": "Data"},
 )
 
 # ---------------------------------------------------------------------------
@@ -768,6 +809,7 @@ app_config = appconfiguration.ConfigurationStore(
     public_network_access="Disabled",
     disable_local_auth=True,
     soft_delete_retention_in_days=7,
+    tags={**common_tags, "Component": "AppConfiguration", "Tier": "Data"},
 )
 
 # ---------------------------------------------------------------------------
@@ -789,6 +831,7 @@ for _key, _zone_name in _dns_zone_names.items():
         resource_group_name=rg.name,
         location="Global",
         private_zone_name=_zone_name,
+        tags={**common_tags, "Component": "PrivateDNSZone", "Tier": "Networking"},
     )
     _private_dns_zones[_key] = _dns_zone
 
@@ -801,6 +844,7 @@ for _key, _zone_name in _dns_zone_names.items():
         location="Global",
         virtual_network=network.SubResourceArgs(id=vnet.id),
         registration_enabled=False,
+        tags={**common_tags, "Component": "VNetLink", "Tier": "Networking"},
     )
 
 # ---------------------------------------------------------------------------
@@ -827,6 +871,9 @@ def _create_private_endpoint(
                 group_ids=[subresource],
             )
         ],
+        # Component is static so Cloudcraft can filter all private endpoints together;
+        # Service identifies which backend service this endpoint fronts.
+        tags={**common_tags, "Component": "PrivateEndpoint", "Service": name, "Tier": "Networking"},
     )
 
     network.PrivateDnsZoneGroup(
@@ -1010,6 +1057,7 @@ monitor.AutoscaleSetting(
             rules=[],
         )
     ],
+    tags={**common_tags, "Component": "AutoscaleSetting", "Tier": "Compute"},
 )
 
 # ---------------------------------------------------------------------------
@@ -1033,6 +1081,7 @@ action_group = monitor.ActionGroup(
         if alert_email
         else []
     ),
+    tags={**common_tags, "Component": "ActionGroup", "Tier": "Monitoring"},
 )
 
 # Alert fires when WAF blocks more than 10 requests in any 5-minute window
@@ -1071,6 +1120,7 @@ monitor.MetricAlert(
         )
     ],
     auto_mitigate=True,
+    tags={**common_tags, "Component": "WAFBlockedAlert", "Tier": "Monitoring"},
 )
 
 # ---------------------------------------------------------------------------
@@ -1117,6 +1167,7 @@ dns_resolver = dnsresolver.DnsResolver(
     resource_group_name=rg.name,
     location=rg.location,
     virtual_network=dnsresolver.SubResourceArgs(id=vnet.id),
+    tags={**common_tags, "Component": "DNSResolver", "Tier": "Networking"},
 )
 
 dns_inbound_endpoint = dnsresolver.InboundEndpoint(
@@ -1131,6 +1182,7 @@ dns_inbound_endpoint = dnsresolver.InboundEndpoint(
             private_ip_allocation_method="Dynamic",
         )
     ],
+    tags={**common_tags, "Component": "DNSResolverInboundEndpoint", "Tier": "Networking"},
 )
 
 # ---------------------------------------------------------------------------
