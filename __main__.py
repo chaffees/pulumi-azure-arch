@@ -96,6 +96,24 @@ app_gw_capacity: int = int(config.get("appGwCapacity") or "2")
 autoscale_min: str = config.get("autoscaleMinCapacity") or "3"
 autoscale_max: str = config.get("autoscaleMaxCapacity") or "10"
 log_retention_days: int = int(config.get("logRetentionDays") or "30")
+kv_soft_delete_retention: int = int(config.get("kvSoftDeleteRetentionDays") or "7")     # min 7, max 90
+app_config_soft_delete_retention: int = int(config.get("appConfigSoftDeleteRetentionDays") or "1")  # min 1, max 7
+# Network addressing — use non-overlapping CIDRs per environment when deploying
+# multiple stacks into the same subscription or connected via VNet peering.
+vnet_address_prefix: str = config.get("vnetAddressPrefix") or "10.0.0.0/16"
+subnet_appgw_cidr: str = config.get("subnetAppGwCidr") or "10.0.1.0/24"
+subnet_ase_cidr: str = config.get("subnetAseCidr") or "10.0.2.0/24"
+subnet_pe_cidr: str = config.get("subnetPeCidr") or "10.0.3.0/24"
+subnet_dns_resolver_cidr: str = config.get("subnetDnsResolverCidr") or "10.0.4.0/28"
+# Availability — disable zone redundancy for dev to reduce cost; enable for QA/prod
+ase_zone_redundant: bool = config.get_bool("aseZoneRedundant") or False
+sql_zone_redundant: bool = config.get_bool("sqlZoneRedundant") or False
+# SQL audit log retention in days (0 = unlimited; use a small value for dev)
+sql_audit_retention_days: int = int(config.get("sqlAuditRetentionDays") or "7")
+# WAF alert — number of blocked requests in the window before firing
+waf_alert_threshold: int = int(config.get("wafAlertThreshold") or "10")
+# App Gateway backend request timeout in seconds
+appgw_request_timeout: int = int(config.get("appGwRequestTimeoutSeconds") or "20")
 
 client_config = authorization.get_client_config()
 subscription_id: str = client_config.subscription_id
@@ -150,7 +168,7 @@ vnet = network.VirtualNetwork(
     resource_group_name=rg.name,
     location=rg.location,
     address_space=network.AddressSpaceArgs(
-        address_prefixes=["10.0.0.0/16"],
+        address_prefixes=[vnet_address_prefix],
     ),
     tags={**common_tags, "Component": "VirtualNetwork", "Tier": "Networking"},
 )
@@ -302,7 +320,7 @@ appgw_subnet = network.Subnet(
     f"{prefix}-appgw-subnet",
     resource_group_name=rg.name,
     virtual_network_name=vnet.name,
-    address_prefix="10.0.1.0/24",
+    address_prefix=subnet_appgw_cidr,
     network_security_group=network.SubResourceArgs(id=nsg_appgw.id),
 )
 
@@ -312,7 +330,7 @@ ase_subnet = network.Subnet(
     f"{prefix}-ase-subnet",
     resource_group_name=rg.name,
     virtual_network_name=vnet.name,
-    address_prefix="10.0.2.0/24",
+    address_prefix=subnet_ase_cidr,
     delegations=[
         network.DelegationArgs(
             name="ase-delegation",
@@ -328,7 +346,7 @@ private_endpoint_subnet = network.Subnet(
     f"{prefix}-pe-subnet",
     resource_group_name=rg.name,
     virtual_network_name=vnet.name,
-    address_prefix="10.0.3.0/24",
+    address_prefix=subnet_pe_cidr,
     private_endpoint_network_policies="Disabled",
     network_security_group=network.SubResourceArgs(id=nsg_pe.id),
     opts=pulumi.ResourceOptions(depends_on=[ase_subnet]),
@@ -339,7 +357,7 @@ dns_resolver_subnet = network.Subnet(
     f"{prefix}-dns-resolver-subnet",
     resource_group_name=rg.name,
     virtual_network_name=vnet.name,
-    address_prefix="10.0.4.0/28",
+    address_prefix=subnet_dns_resolver_cidr,
     delegations=[
         network.DelegationArgs(
             name="dns-resolver-delegation",
@@ -391,7 +409,7 @@ ase = web.AppServiceEnvironment(
         id=ase_subnet.id,
     ),
     kind="ASEV3",
-    zone_redundant=True,
+    zone_redundant=ase_zone_redundant,
     # ILB mode: inbound VIP is a private IP inside the ASE subnet; no public
     # IP is attached to the ASE itself.
     internal_load_balancing_mode="Web, Publishing",
@@ -475,7 +493,7 @@ key_vault = keyvault.Vault(
         enable_rbac_authorization=True,
         enabled_for_template_deployment=True,
         enable_soft_delete=True,
-        soft_delete_retention_in_days=90,
+        soft_delete_retention_in_days=kv_soft_delete_retention,
         public_network_access="Disabled",
         network_acls=keyvault.NetworkRuleSetArgs(
             default_action="Deny",
@@ -677,7 +695,7 @@ app_gateway = network.ApplicationGateway(
             cookie_based_affinity="Disabled",
             # Preserve the original host header so App Service accepts the request
             pick_host_name_from_backend_address=True,
-            request_timeout=30,
+            request_timeout=appgw_request_timeout,
         )
     ],
     http_listeners=[
@@ -826,7 +844,7 @@ sql_database = sql.Database(
         name=sql_sku_name,
         tier=sql_sku_tier,
     ),
-    zone_redundant=True,
+    zone_redundant=sql_zone_redundant,
     tags={**common_tags, "Component": "SQLDatabase", "Tier": "Data"},
 )
 
@@ -862,7 +880,7 @@ app_config = appconfiguration.ConfigurationStore(
     sku=appconfiguration.SkuArgs(name=app_config_sku),
     public_network_access="Disabled",
     disable_local_auth=True,
-    soft_delete_retention_in_days=7,
+    soft_delete_retention_in_days=app_config_soft_delete_retention,
     tags={**common_tags, "Component": "AppConfiguration", "Tier": "Data"},
 )
 
@@ -1154,7 +1172,7 @@ monitor.MetricAlert(
                 metric_name="BlockedRequestCount",
                 metric_namespace="Microsoft.Network/applicationGateways",
                 operator="GreaterThan",
-                threshold=10,
+                threshold=waf_alert_threshold,
                 time_aggregation="Total",
                 criterion_type="StaticThresholdCriterion",
             )
@@ -1186,7 +1204,7 @@ sql.ServerBlobAuditingPolicy(
         "FAILED_DATABASE_AUTHENTICATION_GROUP",
         "BATCH_COMPLETED_GROUP",
     ],
-    retention_days=90,
+    retention_days=sql_audit_retention_days,
 )
 
 # Server-level security alert policy (Threat Detection / Advanced Threat Protection)

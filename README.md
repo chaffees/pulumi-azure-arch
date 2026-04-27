@@ -236,4 +236,45 @@ Configure your on-premises DNS servers to **forward all `privatelink.*` queries*
 pulumi destroy
 ```
 
-> **Note:** The Key Vault has soft-delete enabled (90-day retention). If you destroy and redeploy with the same prefix, the vault name will conflict with the soft-deleted instance. Either purge it first (`az keyvault purge --name <name>`) or change the `prefix` config value.
+#### Resources with Azure-enforced soft-delete
+
+Three resources are **not immediately destroyed** by `pulumi destroy` — Azure moves them to a soft-deleted state and holds the name reservation for a retention period. If you redeploy with the same `prefix` before the retention window expires, the deployment will fail with a name conflict.
+
+| Resource | Retention | Configured in |
+|---|---|---|
+| Key Vault `{prefix}-kv` | 7 days (Azure minimum) | `soft_delete_retention_in_days=7` in `__main__.py` |
+| App Configuration `{prefix}-appconfig` | 1 day (Azure minimum) | `soft_delete_retention_in_days=1` in `__main__.py` |
+| Log Analytics Workspace `{prefix}-log-workspace` | 14 days | Azure platform default — no opt-out |
+
+#### Purging immediately after destroy (for repeated deploy/destroy cycles)
+
+Run these commands **after** `pulumi destroy` completes to fully remove the soft-deleted resources and free their names:
+
+```bash
+PREFIX=$(pulumi config get prefix 2>/dev/null || echo "webapp")
+LOCATION=$(pulumi config get location 2>/dev/null || echo "eastus")
+RG="${PREFIX}-rg"
+
+# 1. Purge Key Vault (90-day soft-delete)
+az keyvault purge \
+  --name "${PREFIX}-kv" \
+  --location "${LOCATION}"
+
+# 2. Purge App Configuration (7-day soft-delete)
+az appconfig purge \
+  --name "${PREFIX}-appconfig" \
+  --location "${LOCATION}" \
+  --yes
+
+# 3. Force-delete Log Analytics Workspace (14-day soft-delete)
+#    The resource group is already gone after pulumi destroy, so this only
+#    applies if you destroyed resources individually rather than the full stack.
+#    If the RG is gone this command will return a "not found" error — that is fine.
+az monitor log-analytics workspace delete \
+  --resource-group "${RG}" \
+  --workspace-name "${PREFIX}-log-workspace" \
+  --force true \
+  --yes
+```
+
+> **Tip:** If you only want to avoid name conflicts without waiting out the retention window, set a different `prefix` for the new deployment: `pulumi config set prefix <newprefix>`.

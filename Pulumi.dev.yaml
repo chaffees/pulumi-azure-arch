@@ -19,3 +19,20 @@ config:
   pulumi-azure-arch:autoscaleMinCapacity: "3"
   pulumi-azure-arch:autoscaleMaxCapacity: "10"
   pulumi-azure-arch:logRetentionDays: "30"
+  pulumi-azure-arch:kvSoftDeleteRetentionDays: "7"
+  pulumi-azure-arch:appConfigSoftDeleteRetentionDays: "1"
+  # Network addressing
+  pulumi-azure-arch:vnetAddressPrefix: "10.0.0.0/16"
+  pulumi-azure-arch:subnetAppGwCidr: "10.0.1.0/24"
+  pulumi-azure-arch:subnetAseCidr: "10.0.2.0/24"
+  pulumi-azure-arch:subnetPeCidr: "10.0.3.0/24"
+  pulumi-azure-arch:subnetDnsResolverCidr: "10.0.4.0/28"
+  # Availability — false for dev to minimize cost; set true for QA/prod
+  pulumi-azure-arch:aseZoneRedundant: "false"
+  pulumi-azure-arch:sqlZoneRedundant: "false"
+  # SQL auditing
+  pulumi-azure-arch:sqlAuditRetentionDays: "7"
+  # WAF alert
+  pulumi-azure-arch:wafAlertThreshold: "10"
+  # App Gateway backend timeout (seconds)
+  pulumi-azure-arch:appGwRequestTimeoutSeconds: "20"
