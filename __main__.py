@@ -3,27 +3,30 @@
 Implements the following components:
 - Virtual Network with four subnets:
     • Application Gateway subnet
-    • App Service integration subnet (delegated to Microsoft.Web/serverFarms)
+    • App Service Environment (ASE) subnet (delegated to
+      Microsoft.Web/hostingEnvironments, /24 minimum required by ASEv3)
     • Private endpoint subnet
     • DNS Resolver inbound subnet (delegated to Microsoft.Network/dnsResolvers)
 - DDoS Protection Plan (attached to the VNet)
 - Network Security Groups on every subnet:
     • App Gateway subnet: allow 80/443 inbound, GatewayManager, AzureLoadBalancer
-    • Integration, private-endpoint, and DNS-resolver subnets: deny internet inbound
-- Azure Application Gateway (WAF_v2) with WAF Policy (OWASP 3.2, Prevention)
-    • SSL policy: AppGwSslPolicy20220101 (TLS 1.2+, modern cipher suites
-    • App Gateway subnet: allow 80/443 inbound, GatewayManager, AzureLoadBalancer
-    • Integration, private-endpoint, and DNS-resolver subnets: deny internet inbound
+    • ASE, private-endpoint, and DNS-resolver subnets: deny internet inbound
 - Azure Application Gateway (WAF_v2) with WAF Policy (OWASP 3.2, Prevention)
     • SSL policy: AppGwSslPolicy20220101 (TLS 1.2+, modern cipher suites)
     • HTTPS listener with a self-signed TLS certificate stored in Key Vault
       (replace with a CA-signed cert for production)
     • Permanent HTTP → HTTPS redirect
     • User-assigned managed identity for Key Vault certificate access
-- Zone-redundant App Service Plan (PremiumV3 P1v3) and Web App
+- App Service Environment v3 (ASEv3) — zone-redundant, ILB (internal VIP)
+    • Dedicated subnet inside the VNet; apps are inherently VNet-native
+    • Zone-redundant, ILB mode ("Web, Publishing") keeps the ASE inbound IP
+      private — all inbound traffic flows through the Application Gateway
+- Zone-redundant App Service Plan (IsolatedV2 I1v2) inside the ASE
     • System-assigned Managed Identity
-    • VNet integration via the integration subnet
     • Autoscale profile enforcing a minimum of 3 instances
+- Web App running on the ASE App Service Plan
+    • System-assigned Managed Identity
+    • No separate VNet integration needed — the ASE subnet IS the VNet boundary
 - Azure SQL Server + Database (zone-redundant GeneralPurpose)
     • Server-level blob auditing routed to Azure Monitor
     • Threat Detection / Security Alert Policy
@@ -33,7 +36,7 @@ Implements the following components:
 - Azure App Configuration (Standard SKU, public access disabled)
     • App Configuration Data Reader role for the Web App managed identity
 - Private DNS Zones for each service, linked to the VNet
-- Private Endpoints for App Service, SQL, Key Vault, Storage, and App Configuration
+- Private Endpoints for SQL, Key Vault, Storage, and App Configuration
 - Log Analytics Workspace + Application Insights (workspace-based)
     • Diagnostic settings on App Gateway, SQL Server, and Key Vault
 - Azure Monitor Action Group + WAF Blocked Requests metric alert
@@ -205,10 +208,11 @@ nsg_appgw = network.NetworkSecurityGroup(
     tags={**common_tags, "Component": "NSG-AppGateway", "Tier": "Security"},
 )
 
-# Integration subnet NSG — deny all inbound internet traffic;
-# outbound is unrestricted (App Service controls its own egress via VNet routing)
-nsg_integration = network.NetworkSecurityGroup(
-    f"{prefix}-nsg-integration",
+# ASE subnet NSG — deny all inbound internet traffic.
+# ASEv3 no longer requires the complex management-port rules needed by v1/v2;
+# Azure's platform manages ASE health probes internally.
+nsg_ase = network.NetworkSecurityGroup(
+    f"{prefix}-nsg-ase",
     resource_group_name=rg.name,
     location=rg.location,
     security_rules=[
@@ -224,7 +228,7 @@ nsg_integration = network.NetworkSecurityGroup(
             destination_address_prefix="*",
         ),
     ],
-    tags={**common_tags, "Component": "NSG-AppServiceIntegration", "Tier": "Security"},
+    tags={**common_tags, "Component": "NSG-AppServiceEnvironment", "Tier": "Security"},
 )
 
 # Private endpoint subnet NSG — deny all inbound internet traffic
@@ -283,19 +287,20 @@ appgw_subnet = network.Subnet(
     network_security_group=network.SubResourceArgs(id=nsg_appgw.id),
 )
 
-# App Service VNet-integration subnet — must be delegated
-integration_subnet = network.Subnet(
-    f"{prefix}-integration-subnet",
+# App Service Environment subnet — must be a dedicated /24 (minimum) delegated
+# to Microsoft.Web/hostingEnvironments; no other resources may share this subnet.
+ase_subnet = network.Subnet(
+    f"{prefix}-ase-subnet",
     resource_group_name=rg.name,
     virtual_network_name=vnet.name,
     address_prefix="10.0.2.0/24",
     delegations=[
         network.DelegationArgs(
-            name="app-service-delegation",
-            service_name="Microsoft.Web/serverFarms",
+            name="ase-delegation",
+            service_name="Microsoft.Web/hostingEnvironments",
         )
     ],
-    network_security_group=network.SubResourceArgs(id=nsg_integration.id),
+    network_security_group=network.SubResourceArgs(id=nsg_ase.id),
     opts=pulumi.ResourceOptions(depends_on=[appgw_subnet]),
 )
 
@@ -307,7 +312,7 @@ private_endpoint_subnet = network.Subnet(
     address_prefix="10.0.3.0/24",
     private_endpoint_network_policies="Disabled",
     network_security_group=network.SubResourceArgs(id=nsg_pe.id),
-    opts=pulumi.ResourceOptions(depends_on=[integration_subnet]),
+    opts=pulumi.ResourceOptions(depends_on=[ase_subnet]),
 )
 
 # DNS Resolver inbound subnet — delegated to Microsoft.Network/dnsResolvers
@@ -349,20 +354,49 @@ app_insights = applicationinsights.Component(
 )
 
 # ---------------------------------------------------------------------------
-# App Service Plan (zone-redundant, Premium v3) + Web App
+# App Service Environment v3 (ASEv3)
 # ---------------------------------------------------------------------------
+# ASEv3 deploys a dedicated single-tenant hosting pool into the ASE subnet.
+# Zone-redundant mode spreads the underlying infrastructure across three
+# availability zones.  ILB mode ("Web, Publishing") assigns a private IP as the
+# inbound VIP, so app traffic flows exclusively through the VNet — no direct
+# internet exposure.  The Application Gateway acts as the public entry point
+# and forwards HTTPS traffic to the apps via the Application Gateway's backend
+# pool (hostname resolves to the ILB IP within the VNet).
+ase = web.AppServiceEnvironment(
+    f"{prefix}-ase",
+    hosting_environment_name=f"{prefix}-ase",
+    resource_group_name=rg.name,
+    location=rg.location,
+    virtual_network=web.VirtualNetworkProfileArgs(
+        id=ase_subnet.id,
+    ),
+    kind="ASEV3",
+    zone_redundant=True,
+    # ILB mode: inbound VIP is a private IP inside the ASE subnet; no public
+    # IP is attached to the ASE itself.
+    internal_load_balancing_mode="Web, Publishing",
+    tags={**common_tags, "Component": "AppServiceEnvironment", "Tier": "Compute"},
+)
+
+# ---------------------------------------------------------------------------
+# App Service Plan (IsolatedV2 I1v2) — hosted inside the ASE
+# ---------------------------------------------------------------------------
+# App Service Plans inside an ASE use the IsolatedV2 SKU.  Zone redundancy is
+# inherited from the ASE; do not set zone_redundant on the plan itself.
 app_service_plan = web.AppServicePlan(
     f"{prefix}-asp",
     resource_group_name=rg.name,
     location=rg.location,
+    # Pin the plan to the ASE; this implicitly selects the Isolated pricing tier.
+    hosting_environment_profile=web.HostingEnvironmentProfileArgs(id=ase.id),
     sku=web.SkuDescriptionArgs(
-        name="P1v3",
-        tier="PremiumV3",
-        size="P1v3",
-        family="Pv3",
+        name="I1v2",
+        tier="IsolatedV2",
+        size="I1v2",
+        family="Iv2",
         capacity=3,
     ),
-    zone_redundant=True,
     tags={**common_tags, "Component": "AppServicePlan", "Tier": "Compute"},
 )
 
@@ -388,12 +422,12 @@ web_app = web.WebApp(
                 name="ApplicationInsightsAgent_EXTENSION_VERSION",
                 value="~3",
             ),
-            # Route all outbound traffic through the VNet integration
-            web.NameValuePairArgs(name="WEBSITE_VNET_ROUTE_ALL", value="1"),
         ],
     ),
-    # VNet integration: outbound traffic leaves via the integration subnet
-    virtual_network_subnet_id=integration_subnet.id,
+    # VNet integration (virtual_network_subnet_id) is not required for apps
+    # inside an ASE — the ASE subnet IS the VNet boundary; all outbound traffic
+    # from ASE apps is already routed within the VNet without any additional
+    # integration configuration.
     tags={**common_tags, "Component": "WebApp", "Tier": "Compute"},
 )
 
@@ -816,7 +850,6 @@ app_config = appconfiguration.ConfigurationStore(
 # Private DNS Zones + VNet Links
 # ---------------------------------------------------------------------------
 _dns_zone_names: dict[str, str] = {
-    "appservice": "privatelink.azurewebsites.net",
     "sql": "privatelink.database.windows.net",
     "keyvault": "privatelink.vaultcore.azure.net",
     "blob": "privatelink.blob.core.windows.net",
@@ -890,13 +923,6 @@ def _create_private_endpoint(
     )
     return pe
 
-
-_create_private_endpoint(
-    "appservice",
-    web_app.id,
-    "sites",
-    _private_dns_zones["appservice"],
-)
 
 _create_private_endpoint(
     "sql",
@@ -1191,6 +1217,8 @@ dns_inbound_endpoint = dnsresolver.InboundEndpoint(
 pulumi.export("resource_group_name", rg.name)
 pulumi.export("vnet_name", vnet.name)
 pulumi.export("application_gateway_public_ip", appgw_pip.ip_address)
+pulumi.export("ase_name", ase.name)
+pulumi.export("ase_id", ase.id)
 pulumi.export("web_app_default_hostname", web_app.default_host_name)
 pulumi.export("sql_server_fqdn", sql_server.fully_qualified_domain_name)
 pulumi.export(
