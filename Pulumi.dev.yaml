@@ -9,14 +9,14 @@ config:
   pulumi-azure-arch:aspSku: I1v2
   pulumi-azure-arch:aspSkuTier: IsolatedV2
   pulumi-azure-arch:aspSkuFamily: Iv2
-  pulumi-azure-arch:aspCapacity: "3"
+  pulumi-azure-arch:aspCapacity: "1"
   pulumi-azure-arch:sqlSkuName: GP_Gen5_2
   pulumi-azure-arch:sqlSkuTier: GeneralPurpose
   pulumi-azure-arch:storageSku: Standard_ZRS
   pulumi-azure-arch:appConfigSku: Standard
   pulumi-azure-arch:kvSku: standard
-  pulumi-azure-arch:appGwCapacity: "2"
-  pulumi-azure-arch:autoscaleMinCapacity: "3"
+  pulumi-azure-arch:appGwCapacity: "1"
+  pulumi-azure-arch:autoscaleMinCapacity: "1"
   pulumi-azure-arch:autoscaleMaxCapacity: "10"
   pulumi-azure-arch:logRetentionDays: "30"
   pulumi-azure-arch:kvSoftDeleteRetentionDays: "7"
@@ -27,6 +27,8 @@ config:
   pulumi-azure-arch:subnetAseCidr: "10.0.2.0/24"
   pulumi-azure-arch:subnetPeCidr: "10.0.3.0/24"
   pulumi-azure-arch:subnetDnsResolverCidr: "10.0.4.0/28"
+  # DDoS — disabled for dev (~$2,944/month flat fee); enable for QA/prod
+  pulumi-azure-arch:enableDdos: "false"
   # Availability — false for dev to minimize cost; set true for QA/prod
   pulumi-azure-arch:aseZoneRedundant: "false"
   pulumi-azure-arch:sqlZoneRedundant: "false"

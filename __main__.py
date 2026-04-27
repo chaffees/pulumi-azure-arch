@@ -105,6 +105,8 @@ subnet_appgw_cidr: str = config.get("subnetAppGwCidr") or "10.0.1.0/24"
 subnet_ase_cidr: str = config.get("subnetAseCidr") or "10.0.2.0/24"
 subnet_pe_cidr: str = config.get("subnetPeCidr") or "10.0.3.0/24"
 subnet_dns_resolver_cidr: str = config.get("subnetDnsResolverCidr") or "10.0.4.0/28"
+# DDoS Protection Plan — expensive (~$2,944/month flat fee); disable for dev/test
+enable_ddos: bool = config.get_bool("enableDdos") or False
 # Availability — disable zone redundancy for dev to reduce cost; enable for QA/prod
 ase_zone_redundant: bool = config.get_bool("aseZoneRedundant") or False
 sql_zone_redundant: bool = config.get_bool("sqlZoneRedundant") or False
@@ -153,13 +155,17 @@ rg = resources.ResourceGroup(
 )
 
 # ---------------------------------------------------------------------------
-# DDoS Protection Plan
+# DDoS Protection Plan (optional — set enableDdos=true for QA/prod)
 # ---------------------------------------------------------------------------
-ddos_plan = network.DdosProtectionPlan(
-    f"{prefix}-ddos",
-    resource_group_name=rg.name,
-    location=rg.location,
-    tags={**common_tags, "Component": "DDoSProtection", "Tier": "Security"},
+ddos_plan = (
+    network.DdosProtectionPlan(
+        f"{prefix}-ddos",
+        resource_group_name=rg.name,
+        location=rg.location,
+        tags={**common_tags, "Component": "DDoSProtection", "Tier": "Security"},
+    )
+    if enable_ddos
+    else None
 )
 
 # ---------------------------------------------------------------------------
@@ -171,6 +177,10 @@ vnet = network.VirtualNetwork(
     location=rg.location,
     address_space=network.AddressSpaceArgs(
         address_prefixes=[vnet_address_prefix],
+    ),
+    enable_ddos_protection=enable_ddos,
+    ddos_protection_plan=(
+        network.SubResourceArgs(id=ddos_plan.id) if ddos_plan else None
     ),
     tags={**common_tags, "Component": "VirtualNetwork", "Tier": "Networking"},
 )
