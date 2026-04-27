@@ -78,6 +78,25 @@ sql_admin_password = config.require_secret("sqlAdminPassword")
 # Optional: set to an e-mail address to receive WAF alert notifications
 alert_email: str = config.get("alertEmail") or ""
 
+# ---------------------------------------------------------------------------
+# Resource sizing — set per environment in Pulumi.<stack>.yaml so sizes can
+# be scaled down for dev/test and scaled up for staging/production without
+# any code changes.
+# ---------------------------------------------------------------------------
+asp_sku: str = config.get("aspSku") or "I1v2"           # I1v2 / I2v2 / I3v2
+asp_sku_tier: str = config.get("aspSkuTier") or "IsolatedV2"
+asp_sku_family: str = config.get("aspSkuFamily") or "Iv2"
+asp_capacity: int = int(config.get("aspCapacity") or "3")
+sql_sku_name: str = config.get("sqlSkuName") or "GP_Gen5_2"   # GP_Gen5_2 / BC_Gen5_2
+sql_sku_tier: str = config.get("sqlSkuTier") or "GeneralPurpose"  # GeneralPurpose / BusinessCritical
+storage_sku: str = config.get("storageSku") or "Standard_ZRS"    # Standard_ZRS / Standard_GRS
+app_config_sku: str = config.get("appConfigSku") or "Standard"   # Standard / Free
+kv_sku: str = config.get("kvSku") or "standard"                  # standard / premium
+app_gw_capacity: int = int(config.get("appGwCapacity") or "2")
+autoscale_min: str = config.get("autoscaleMinCapacity") or "3"
+autoscale_max: str = config.get("autoscaleMaxCapacity") or "10"
+log_retention_days: int = int(config.get("logRetentionDays") or "30")
+
 client_config = authorization.get_client_config()
 subscription_id: str = client_config.subscription_id
 tenant_id: str = client_config.tenant_id
@@ -339,7 +358,7 @@ log_workspace = operationalinsights.Workspace(
     resource_group_name=rg.name,
     location=rg.location,
     sku=operationalinsights.WorkspaceSkuArgs(name="PerGB2018"),
-    retention_in_days=30,
+    retention_in_days=log_retention_days,
     tags={**common_tags, "Component": "LogAnalyticsWorkspace", "Tier": "Monitoring"},
 )
 
@@ -391,11 +410,11 @@ app_service_plan = web.AppServicePlan(
     # Pin the plan to the ASE; this implicitly selects the Isolated pricing tier.
     hosting_environment_profile=web.HostingEnvironmentProfileArgs(id=ase.id),
     sku=web.SkuDescriptionArgs(
-        name="I1v2",
-        tier="IsolatedV2",
-        size="I1v2",
-        family="Iv2",
-        capacity=3,
+        name=asp_sku,
+        tier=asp_sku_tier,
+        size=asp_sku,
+        family=asp_sku_family,
+        capacity=asp_capacity,
     ),
     tags={**common_tags, "Component": "AppServicePlan", "Tier": "Compute"},
 )
@@ -452,7 +471,7 @@ key_vault = keyvault.Vault(
     location=rg.location,
     properties=keyvault.VaultPropertiesArgs(
         tenant_id=tenant_id,
-        sku=keyvault.SkuArgs(name="standard", family="A"),
+        sku=keyvault.SkuArgs(name=kv_sku, family="A"),
         enable_rbac_authorization=True,
         enabled_for_template_deployment=True,
         enable_soft_delete=True,
@@ -612,7 +631,7 @@ app_gateway = network.ApplicationGateway(
     sku=network.ApplicationGatewaySkuArgs(
         name="WAF_v2",
         tier="WAF_v2",
-        capacity=2,
+        capacity=app_gw_capacity,
     ),
     zones=["1", "2", "3"],
     gateway_ip_configurations=[
@@ -804,8 +823,8 @@ sql_database = sql.Database(
     location=rg.location,
     server_name=sql_server.name,
     sku=sql.SkuArgs(
-        name="GP_Gen5_2",
-        tier="GeneralPurpose",
+        name=sql_sku_name,
+        tier=sql_sku_tier,
     ),
     zone_redundant=True,
     tags={**common_tags, "Component": "SQLDatabase", "Tier": "Data"},
@@ -820,7 +839,7 @@ storage_account = storage.StorageAccount(
     account_name=f"{prefix}stor",
     resource_group_name=rg.name,
     location=rg.location,
-    sku=storage.SkuArgs(name="Standard_ZRS"),
+    sku=storage.SkuArgs(name=storage_sku),
     kind="StorageV2",
     enable_https_traffic_only=True,
     minimum_tls_version="TLS1_2",
@@ -840,7 +859,7 @@ app_config = appconfiguration.ConfigurationStore(
     config_store_name=f"{prefix}-appconfig",
     resource_group_name=rg.name,
     location=rg.location,
-    sku=appconfiguration.SkuArgs(name="Standard"),
+    sku=appconfiguration.SkuArgs(name=app_config_sku),
     public_network_access="Disabled",
     disable_local_auth=True,
     soft_delete_retention_in_days=7,
@@ -1077,9 +1096,9 @@ monitor.AutoscaleSetting(
         monitor.AutoscaleProfileArgs(
             name="default",
             capacity=monitor.ScaleCapacityArgs(
-                default="3",
-                minimum="3",
-                maximum="10",
+                default=autoscale_min,
+                minimum=autoscale_min,
+                maximum=autoscale_max,
             ),
             rules=[],
         )

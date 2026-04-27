@@ -5,3 +5,17 @@ config:
   pulumi-azure-arch:prefix: webapp
   pulumi-azure-arch:sqlAdminPassword:
     secure: AAABADI5f9NYuXQOODZ4ELwUDgLwafEK2RGPD6hnsNQtQ3yslgYPOA==
+  # Resource sizing — adjust these per environment to control cost
+  pulumi-azure-arch:aspSku: I1v2
+  pulumi-azure-arch:aspSkuTier: IsolatedV2
+  pulumi-azure-arch:aspSkuFamily: Iv2
+  pulumi-azure-arch:aspCapacity: "3"
+  pulumi-azure-arch:sqlSkuName: GP_Gen5_2
+  pulumi-azure-arch:sqlSkuTier: GeneralPurpose
+  pulumi-azure-arch:storageSku: Standard_ZRS
+  pulumi-azure-arch:appConfigSku: Standard
+  pulumi-azure-arch:kvSku: standard
+  pulumi-azure-arch:appGwCapacity: "2"
+  pulumi-azure-arch:autoscaleMinCapacity: "3"
+  pulumi-azure-arch:autoscaleMaxCapacity: "10"
+  pulumi-azure-arch:logRetentionDays: "30"
