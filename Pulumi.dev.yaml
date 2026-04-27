@@ -36,3 +36,6 @@ config:
   pulumi-azure-arch:wafAlertThreshold: "10"
   # App Gateway backend timeout (seconds)
   pulumi-azure-arch:appGwRequestTimeoutSeconds: "20"
+  # Linux runtime stack — format: RUNTIME|version
+  # Run: az webapp list-runtimes --os linux to see all valid values
+  pulumi-azure-arch:linuxFxVersion: NODE|20-lts

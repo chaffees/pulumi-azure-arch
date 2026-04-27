@@ -114,6 +114,8 @@ sql_audit_retention_days: int = int(config.get("sqlAuditRetentionDays") or "7")
 waf_alert_threshold: int = int(config.get("wafAlertThreshold") or "10")
 # App Gateway backend request timeout in seconds
 appgw_request_timeout: int = int(config.get("appGwRequestTimeoutSeconds") or "20")
+# Linux runtime stack — format: RUNTIME|version (e.g. NODE|20-lts, PYTHON|3.12, DOTNETCORE|8.0)
+linux_fx_version: str = config.get("linuxFxVersion") or "NODE|20-lts"
 
 client_config = authorization.get_client_config()
 subscription_id: str = client_config.subscription_id
@@ -425,6 +427,7 @@ app_service_plan = web.AppServicePlan(
     f"{prefix}-asp",
     resource_group_name=rg.name,
     location=rg.location,
+    kind="linux",
     # Pin the plan to the ASE; this implicitly selects the Isolated pricing tier.
     hosting_environment_profile=web.HostingEnvironmentProfileArgs(id=ase.id),
     sku=web.SkuDescriptionArgs(
@@ -441,6 +444,7 @@ web_app = web.WebApp(
     f"{prefix}-app",
     resource_group_name=rg.name,
     location=rg.location,
+    kind="app,linux",
     server_farm_id=app_service_plan.id,
     # System-assigned Managed Identity — used for Key Vault + Storage access
     identity=web.ManagedServiceIdentityArgs(type="SystemAssigned"),
@@ -450,6 +454,7 @@ web_app = web.WebApp(
         min_tls_version="1.2",
         ftps_state="Disabled",
         http20_enabled=True,
+        linux_fx_version=linux_fx_version,
         app_settings=[
             web.NameValuePairArgs(
                 name="APPLICATIONINSIGHTS_CONNECTION_STRING",
