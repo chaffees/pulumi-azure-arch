@@ -365,7 +365,7 @@ app_insights = applicationinsights.Component(
 # pool (hostname resolves to the ILB IP within the VNet).
 ase = web.AppServiceEnvironment(
     f"{prefix}-ase",
-    hosting_environment_name=f"{prefix}-ase",
+    name=f"{prefix}-ase",
     resource_group_name=rg.name,
     location=rg.location,
     virtual_network=web.VirtualNetworkProfileArgs(
