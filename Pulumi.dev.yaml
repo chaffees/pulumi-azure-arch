@@ -1,5 +1,6 @@
 config:
   azure-native:location: centralus
+  pulumi-azure-arch:environment: dev
   pulumi-azure-arch:location: centralus
   pulumi-azure-arch:prefix: webapp
   pulumi-azure-arch:sqlAdminPassword:
