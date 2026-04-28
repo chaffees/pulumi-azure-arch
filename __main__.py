@@ -118,6 +118,9 @@ waf_alert_threshold: int = int(config.get("wafAlertThreshold") or "10")
 appgw_request_timeout: int = int(config.get("appGwRequestTimeoutSeconds") or "20")
 # Linux runtime stack — format: RUNTIME|version (e.g. NODE|20-lts, PYTHON|3.12, DOTNETCORE|8.0)
 linux_fx_version: str = config.get("linuxFxVersion") or "NODE|20-lts"
+# Log Analytics daily data cap in GB; set to -1 for unlimited (production).
+# A low cap prevents runaway ingestion costs in dev/test environments.
+log_daily_quota_gb: float = float(config.get("logDailyQuotaGb") or "1")
 
 client_config = authorization.get_client_config()
 subscription_id: str = client_config.subscription_id
@@ -389,6 +392,9 @@ log_workspace = operationalinsights.Workspace(
     location=rg.location,
     sku=operationalinsights.WorkspaceSkuArgs(name="PerGB2018"),
     retention_in_days=log_retention_days,
+    workspace_capping=operationalinsights.WorkspaceCappingArgs(
+        daily_quota_gb=log_daily_quota_gb,
+    ),
     tags={**common_tags, "Component": "LogAnalyticsWorkspace", "Tier": "Monitoring"},
 )
 
@@ -932,6 +938,78 @@ for _key, _zone_name in _dns_zone_names.items():
         registration_enabled=False,
         tags={**common_tags, "Component": "VNetLink", "Tier": "Networking"},
     )
+
+# ---------------------------------------------------------------------------
+# Private DNS Zone for ILB ASEv3
+# ---------------------------------------------------------------------------
+# ILB ASEv3 requires a dedicated private DNS zone so every resource in the VNet
+# (including App Gateway backend health probes) resolves app hostnames to the
+# ASE's internal load balancer IP.
+# Zone: {aseName}.appserviceenvironment.net
+# Records: *  → ILB IP (all apps)
+#          @  → ILB IP (zone apex)
+#          *.scm → ILB IP (Kudu/SCM endpoints)
+# Note: the ILB IP is only known after the ASE is fully provisioned;
+# these records will show [unknown] during `pulumi preview` on a fresh deploy.
+_ase_ilb_ip = ase.networking_configuration.apply(
+    lambda nc: nc.internal_inbound_ip_addresses[0]
+    if nc and nc.internal_inbound_ip_addresses
+    else None
+)
+
+_ase_dns_zone = privatedns.PrivateZone(
+    f"{prefix}-dns-ase",
+    resource_group_name=rg.name,
+    location="Global",
+    private_zone_name=ase.name.apply(
+        lambda n: f"{n}.appserviceenvironment.net"
+    ),
+    tags={**common_tags, "Component": "PrivateDNSZone-ASE", "Tier": "Networking"},
+)
+
+privatedns.VirtualNetworkLink(
+    f"{prefix}-dns-link-ase",
+    resource_group_name=rg.name,
+    private_zone_name=_ase_dns_zone.name,
+    virtual_network_link_name=f"{prefix}-link-ase",
+    location="Global",
+    virtual_network=network.SubResourceArgs(id=vnet.id),
+    registration_enabled=False,
+    tags={**common_tags, "Component": "VNetLink", "Tier": "Networking"},
+)
+
+# Wildcard — {appName}.{aseName}.appserviceenvironment.net
+privatedns.PrivateRecordSet(
+    f"{prefix}-dns-ase-wildcard",
+    resource_group_name=rg.name,
+    private_zone_name=_ase_dns_zone.name,
+    relative_record_set_name="*",
+    record_type="A",
+    ttl=3600,
+    a_records=[privatedns.ARecordArgs(ipv4_address=_ase_ilb_ip)],
+)
+
+# Apex — zone apex direct queries
+privatedns.PrivateRecordSet(
+    f"{prefix}-dns-ase-apex",
+    resource_group_name=rg.name,
+    private_zone_name=_ase_dns_zone.name,
+    relative_record_set_name="@",
+    record_type="A",
+    ttl=3600,
+    a_records=[privatedns.ARecordArgs(ipv4_address=_ase_ilb_ip)],
+)
+
+# SCM wildcard — *.scm.{aseName}.appserviceenvironment.net
+privatedns.PrivateRecordSet(
+    f"{prefix}-dns-ase-scm",
+    resource_group_name=rg.name,
+    private_zone_name=_ase_dns_zone.name,
+    relative_record_set_name="*.scm",
+    record_type="A",
+    ttl=3600,
+    a_records=[privatedns.ARecordArgs(ipv4_address=_ase_ilb_ip)],
+)
 
 # ---------------------------------------------------------------------------
 # Private Endpoints

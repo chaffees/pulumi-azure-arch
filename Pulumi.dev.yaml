@@ -41,3 +41,5 @@ config:
   # Linux runtime stack — format: RUNTIME|version
   # Run: az webapp list-runtimes --os linux to see all valid values
   pulumi-azure-arch:linuxFxVersion: NODE|20-lts
+  # Log Analytics daily ingestion cap in GB (-1 = unlimited; increase for prod)
+  pulumi-azure-arch:logDailyQuotaGb: "1"
