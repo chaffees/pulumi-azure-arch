@@ -46,19 +46,36 @@ from pulumi_azure_components import (
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
+# pulumi.Config() reads values from Pulumi.<stack>.yaml (or the Pulumi ESC
+# environment). Calling config.get("key") returns None if the key is absent,
+# so we fall back to a sensible default with `or "value"`.  For sensitive
+# data (passwords, API keys) we use config.require_secret() which keeps the
+# value encrypted in the state file and never prints it in plain text.
 config = pulumi.Config()
+
+# The Azure region where every resource will be deployed.
 location: str = config.get("location") or "eastus"
+
+# Short identifier prepended to every resource name, e.g. "webapp" produces
+# "webapp-rg", "webapp-vnet", "webapp-kv", etc.  Change per environment so
+# multiple stacks can coexist in the same subscription without name clashes.
 prefix: str = config.get("prefix") or "webapp"
+
+# SQL Server administrator credentials.  The password is stored as a Pulumi
+# secret so it is encrypted at rest and never logged during preview/up.
 sql_admin_login: str = config.get("sqlAdminLogin") or "sqladmin"
 sql_admin_password = config.require_secret("sqlAdminPassword")
-# Optional: set to an e-mail address to receive WAF alert notifications
+
+# Optional: set to an e-mail address to receive WAF alert notifications.
 alert_email: str = config.get("alertEmail") or ""
 
 # ---------------------------------------------------------------------------
-# Resource sizing — set per environment in Pulumi.<stack>.yaml so sizes can
-# be scaled down for dev/test and scaled up for staging/production without
-# any code changes.
+# Resource sizing
 # ---------------------------------------------------------------------------
+# All sizing values are read from Pulumi.<stack>.yaml so the same code can
+# run as a small dev deployment (cheap SKUs, no zone redundancy) or a
+# full production deployment (large SKUs, zone redundancy, DDoS) without
+# any Python changes — just different config files.
 asp_sku: str = config.get("aspSku") or "I1v2"           # I1v2 / I2v2 / I3v2
 asp_sku_tier: str = config.get("aspSkuTier") or "IsolatedV2"
 asp_sku_family: str = config.get("aspSkuFamily") or "Iv2"
@@ -98,6 +115,14 @@ linux_fx_version: str = config.get("linuxFxVersion") or "NODE|20-lts"
 # A low cap prevents runaway ingestion costs in dev/test environments.
 log_daily_quota_gb: float = float(config.get("logDailyQuotaGb") or "1")
 
+# ---------------------------------------------------------------------------
+# Runtime Azure context
+# ---------------------------------------------------------------------------
+# get_client_config() queries the Azure API to discover the subscription and
+# tenant that the current credential has access to.  We need both IDs at
+# several points: the tenant ID goes into Key Vault configuration so it knows
+# which Entra directory to use for RBAC; the subscription ID is concatenated
+# into role-assignment scope strings.
 client_config = authorization.get_client_config()
 subscription_id: str = client_config.subscription_id
 tenant_id: str = client_config.tenant_id
@@ -107,16 +132,21 @@ tenant_id: str = client_config.tenant_id
 # ---------------------------------------------------------------------------
 environment: str = config.get("environment") or "dev"
 
-# Common tags applied to every taggable resource.
-# Cloudcraft reads these tags to group, label, and filter resources when
-# building architecture diagrams of your Azure environment:
-#   - Application: groups all resources that belong to this application
-#   - Component:   describes the specific role of a resource (set per-resource)
-#   - Environment: separates dev / staging / prod deployments
-#   - ManagedBy:   identifies Pulumi as the IaC tool that owns these resources
-#   - Project:     links resources back to this Pulumi project repository
-#   - Tier:        architectural layer (Networking / Security / Compute /
-#                  Data / Monitoring / Identity / Management)
+# common_tags is a Python dictionary (key → value map) that every component
+# receives.  Each component merges extra keys into it for each resource using
+# the dict spread syntax: {**common_tags, "Component": "MyResource"}.
+# The ** operator «unpacks» all key-value pairs from common_tags into the new
+# dict, then the extra keys are appended.  This gives every resource the base
+# tags PLUS a unique Component and Tier tag without repeating the common tags.
+#
+# Tag meanings:
+#   Application: groups all resources that belong to this application
+#   Component:   describes the specific role of a resource (set per-resource)
+#   Environment: separates dev / staging / prod deployments
+#   ManagedBy:   identifies Pulumi as the IaC tool that owns these resources
+#   Project:     links resources back to this Pulumi project repository
+#   Tier:        architectural layer (Networking / Security / Compute /
+#                Data / Monitoring / Identity / Management)
 common_tags: dict[str, str] = {
     "Application": prefix,
     "Environment": environment,
@@ -127,6 +157,11 @@ common_tags: dict[str, str] = {
 # ---------------------------------------------------------------------------
 # Resource Group
 # ---------------------------------------------------------------------------
+# A Resource Group is an Azure container that holds all resources for this
+# deployment.  It has its own location, but individual resources can be in
+# different regions (useful for global DNS zones which use "Global").
+# The f-string f"{prefix}-rg" produces e.g. "webapp-rg" — the leading "f"
+# marks a Python f-string where {expressions} are evaluated at runtime.
 rg = resources.ResourceGroup(
     f"{prefix}-rg",
     location=location,
@@ -136,6 +171,20 @@ rg = resources.ResourceGroup(
 # ---------------------------------------------------------------------------
 # Components
 # ---------------------------------------------------------------------------
+# Each component below is a self-contained Pulumi ComponentResource that
+# creates several Azure resources internally.  We pass an Args dataclass to
+# each component instead of many individual keyword arguments — this makes
+# function signatures stable and easy to read.
+#
+# Components are instantiated in dependency order: Networking first (VNet and
+# subnets must exist before anything can attach to them), then Observability
+# (Log Analytics workspace must exist before diagnostics are attached), then
+# Key Vault, App Service, Application Gateway, and so on.
+#
+# Pulumi outputs such as ``net.vnet.id`` are *promises* — they resolve to the
+# real Azure resource ID only after ``pulumi up`` runs.  Passing them to a
+# subsequent component is fine because Pulumi tracks the dependency and waits
+# for the first resource to be created before evaluating the output.
 
 net = NetworkingComponent(
     "networking",
@@ -282,6 +331,21 @@ dns_resolver = DnsResolverComponent(
 # ---------------------------------------------------------------------------
 # Cross-component Role Assignments
 # ---------------------------------------------------------------------------
+# Azure RBAC (Role-Based Access Control) grants identities permission to
+# perform specific actions on specific resources.  Role assignments live here
+# — in the orchestrator — rather than inside the individual components because
+# they cross component boundaries: e.g. the App Service component does not
+# know about the Key Vault component, but the orchestrator knows both.
+#
+# Each managed identity used here is a *service principal* automatically
+# created by Azure when you enable "SystemAssigned" or "UserAssigned" identity
+# on a resource.  Service principals can be granted roles just like human
+# user accounts, but they authenticate automatically without passwords.
+#
+# Built-in role GUIDs never change across subscriptions — they are global
+# Azure constants you can look up at:
+# https://learn.microsoft.com/azure/role-based-access-control/built-in-roles
+
 _web_app_principal_id = app.web_app.identity.principal_id
 
 # App Gateway managed identity → Key Vault Secrets User
@@ -343,6 +407,10 @@ authorization.RoleAssignment(
 # ---------------------------------------------------------------------------
 # Stack Outputs
 # ---------------------------------------------------------------------------
+# pulumi.export() registers a value as a named output of this stack.  After
+# ``pulumi up`` completes, all exported values are printed in the terminal and
+# are accessible via ``pulumi stack output <name>`` or as inputs to other
+# Pulumi stacks that declare a StackReference to this one.
 pulumi.export("resource_group_name", rg.name)
 pulumi.export("vnet_name", net.vnet.name)
 pulumi.export("application_gateway_public_ip", gw.public_ip.ip_address)
