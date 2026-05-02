@@ -22,7 +22,7 @@ import pulumi
 import pulumi_azure_native.authorization as authorization
 import pulumi_azure_native.resources as resources
 
-from components import (
+from pulumi_azure_components import (
     AppConfigArgs,
     AppConfigComponent,
     AppServiceArgs,
