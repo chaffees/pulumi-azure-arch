@@ -8,7 +8,7 @@ A production-ready, security-hardened Azure web application stack defined as cod
 |-------|--------------|
 | **Networking** | Hub VNet (10.0.0.0/16), DDoS Protection Plan, NSGs on every subnet |
 | **Ingress** | Application Gateway WAF_v2 — OWASP 3.2 Prevention, TLS 1.2+, HTTP→HTTPS redirect |
-| **Compute** | App Service (PremiumV3, zone-redundant, autoscale min 3) with VNet integration |
+| **Compute** | App Service Environment v3 (ILB, IsolatedV2, min 2 instances, CPU autoscale, health check, upgrade preference, optional staging slot) |
 | **Database** | Azure SQL (GeneralPurpose, zone-redundant, public access off, threat detection on) |
 | **Secrets** | Azure Key Vault (RBAC, soft-delete, public access off) |
 | **Storage** | Azure Storage (ZRS, public access off) |
@@ -57,7 +57,7 @@ graph TB
         end
 
         DDOS["DDoS Protection Plan"]
-        APPSVC["App Service\nPremiumV3 P1v3, zone-redundant\nSystem-assigned MI · Autoscale min=3"]
+        APPSVC["ASEv3 ILB · IsolatedV2\nMin 2 instances · CPU autoscale\nHealth check · System-assigned MI"]
         SQL["Azure SQL\nGeneralPurpose, zone-redundant\nAudit → Monitor · Threat Detection"]
         KV["Azure Key Vault\nRBAC · soft-delete\nTLS cert stored here"]
         STG["Azure Storage\nZRS · public disabled"]
@@ -184,6 +184,11 @@ Deployment takes approximately **10–15 minutes** for the first run (Applicatio
 | `sqlAdminLogin` | No | `sqladmin` | SQL Server administrator username |
 | `sqlAdminPassword` | **Yes** | — | SQL Server administrator password (stored encrypted as a Pulumi secret) |
 | `alertEmail` | No | _(empty)_ | Email address to receive WAF blocked-request notifications |
+| `healthCheckPath` | No | `/health` | URL path the App Service platform pings to verify instance health |
+| `upgradePreference` | No | `None` | When the ASE receives platform upgrades: `None` (automatic), `Early`, `Late`, or `Manual` |
+| `enableStagingSlot` | No | `false` | Set `true` to create a `staging` deployment slot for zero-downtime swap-based deployments (production) |
+| `aspCapacity` | No | `2` | Number of pre-warmed ASE worker instances (dev stack default; set to ≥ 3 for zone-redundant) |
+| `autoscaleMinCapacity` | No | `2` | Autoscale minimum worker count |
 
 > **Naming constraints:** The storage account is named `{prefix}stor` and the Key Vault `{prefix}-kv`. Both have Azure-imposed character limits (24 chars max, lowercase alphanumeric for storage). Keep your prefix short.
 
@@ -203,6 +208,19 @@ After `pulumi up` completes, the following values are printed and can be retriev
 | `app_config_endpoint` | App Configuration endpoint |
 | `app_insights_connection_string` | Application Insights connection string — add to your app's environment |
 | `dns_resolver_inbound_ip` | Private IP of the DNS Resolver inbound endpoint (see On-premises DNS below) |
+| `web_app_staging_hostname` | Default hostname of the staging deployment slot (`null` when `enableStagingSlot=false`) |
+
+## Reliability highlights
+
+The compute layer (ASEv3 + App Service Plan) implements five practices aligned with the [Microsoft reliability guidance for App Service Environments](https://learn.microsoft.com/azure/reliability/reliability-app-service-environment):
+
+| Practice | What is configured | Why it matters |
+|----------|--------------------|----------------|
+| **Minimum 2 instances** | `aspCapacity: "2"` and `autoscaleMinCapacity: "2"` | Ensures at least one healthy instance is always available during rolling platform maintenance or a single-instance failure. |
+| **CPU-based autoscale rules** | Scale-out when average CPU > 70 % for 10 min; scale-in when < 30 % for 10 min | Removes manual capacity management. The plan expands automatically under load and contracts during quiet periods to control cost. |
+| **Health check path** | `healthCheckPath: "/health"` (configurable) | The App Service platform pings this URL on every worker instance. Instances that fail the check are taken out of the load balancer rotation and replaced, preventing traffic from reaching unhealthy workers. |
+| **ASE upgrade preference** | `upgradePreference: "None"` (configurable) | Controls the maintenance window in which the ASE receives Azure platform upgrades. `None` = automatic (earliest available window). Change to `Late` or `Manual` for production environments where you need a longer notice period before upgrades begin. |
+| **Staging deployment slot** | `enableStagingSlot: "false"` in dev, set `true` in production | A staging slot lets you deploy and warm up a new application version before swapping it into production, achieving zero-downtime deployments and a fast rollback path. |
 
 ## Security highlights
 
@@ -247,6 +265,41 @@ Three resources are **not immediately destroyed** by `pulumi destroy` — Azure 
 | Log Analytics Workspace `{prefix}-log-workspace` | 14 days | Azure platform default — no opt-out |
 
 #### Purging immediately after destroy (for repeated deploy/destroy cycles)
+
+**Option A — `purge.py` (recommended)**
+
+`purge.py` is a helper script that runs `pulumi destroy` and then immediately purges all three soft-deleted resources in a single step. Use this whenever you intend to redeploy with the same `prefix`.
+
+**Prerequisites**
+
+- The Python virtual environment must be active (`source venv/bin/activate`).
+- The Azure CLI must be authenticated (`az login`) — the purge commands run as `az` subprocesses.
+- The Pulumi stack must already exist and be selected.
+
+**Steps**
+
+```bash
+# 1. Activate the virtual environment (if not already active)
+source venv/bin/activate          # Windows: venv\Scripts\activate
+
+# 2. Run the script (targets the 'dev' stack by default)
+python purge.py
+
+# To target a different stack, pass --stack:
+python purge.py --stack prod
+```
+
+The script will:
+1. Print the `prefix`, `location`, and stack name it will operate on.
+2. Prompt for confirmation before making any changes — type `y` and press Enter to proceed.
+3. Run `pulumi destroy` (with live output).
+4. Purge the soft-deleted Key Vault (`{prefix}-kv`).
+5. Purge the soft-deleted App Configuration store (`{prefix}-appconfig`).
+6. Force-delete the soft-deleted Log Analytics Workspace (`{prefix}-log-workspace`).
+
+> **Note:** Steps 4–6 may print warnings if a resource was already purged or if its resource group no longer exists — these are expected and the script continues rather than aborting.
+
+**Option B — manual `az` commands**
 
 Run these commands **after** `pulumi destroy` completes to fully remove the soft-deleted resources and free their names:
 

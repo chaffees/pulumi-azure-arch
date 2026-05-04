@@ -9,14 +9,14 @@ config:
   pulumi-azure-arch:aspSku: I1v2
   pulumi-azure-arch:aspSkuTier: IsolatedV2
   pulumi-azure-arch:aspSkuFamily: Iv2
-  pulumi-azure-arch:aspCapacity: "1"
+  pulumi-azure-arch:aspCapacity: "2"
   pulumi-azure-arch:sqlSkuName: GP_Gen5_2
   pulumi-azure-arch:sqlSkuTier: GeneralPurpose
   pulumi-azure-arch:storageSku: Standard_ZRS
   pulumi-azure-arch:appConfigSku: Standard
   pulumi-azure-arch:kvSku: standard
   pulumi-azure-arch:appGwCapacity: "1"
-  pulumi-azure-arch:autoscaleMinCapacity: "1"
+  pulumi-azure-arch:autoscaleMinCapacity: "2"
   pulumi-azure-arch:autoscaleMaxCapacity: "10"
   pulumi-azure-arch:logRetentionDays: "30"
   pulumi-azure-arch:kvSoftDeleteRetentionDays: "7"
@@ -41,5 +41,11 @@ config:
   # Linux runtime stack — format: RUNTIME|version
   # Run: az webapp list-runtimes --os linux to see all valid values
   pulumi-azure-arch:linuxFxVersion: NODE|20-lts
+  # Health check path — App Service pings this URL to verify instance health
+  pulumi-azure-arch:healthCheckPath: "/health"
+  # ASE upgrade preference: None (automatic), Early, Late, or Manual
+  pulumi-azure-arch:upgradePreference: "None"
+  # Staging slot — false for dev; set true for prod (zero-downtime swap deployments)
+  pulumi-azure-arch:enableStagingSlot: "false"
   # Log Analytics daily ingestion cap in GB (-1 = unlimited; increase for prod)
   pulumi-azure-arch:logDailyQuotaGb: "1"

@@ -111,6 +111,13 @@ waf_alert_threshold: int = int(config.get("wafAlertThreshold") or "10")
 appgw_request_timeout: int = int(config.get("appGwRequestTimeoutSeconds") or "20")
 # Linux runtime stack — format: RUNTIME|version (e.g. NODE|20-lts, PYTHON|3.12, DOTNETCORE|8.0)
 linux_fx_version: str = config.get("linuxFxVersion") or "NODE|20-lts"
+# Health check path — the URL the App Service platform pings to verify instance health.
+health_check_path: str = config.get("healthCheckPath") or "/health"
+# ASE upgrade preference — when the environment receives platform upgrades.
+# Options: "None" (automatic), "Early", "Late", "Manual".
+upgrade_preference: str = config.get("upgradePreference") or "None"
+# Staging slot — set to True in production for zero-downtime swap-based deployments.
+enable_staging_slot: bool = config.get_bool("enableStagingSlot") or False
 # Log Analytics daily data cap in GB; set to -1 for unlimited (production).
 # A low cap prevents runaway ingestion costs in dev/test environments.
 log_daily_quota_gb: float = float(config.get("logDailyQuotaGb") or "1")
@@ -246,6 +253,9 @@ app = AppServiceComponent(
         app_insights_connection_string=obs.app_insights.connection_string,
         autoscale_min=autoscale_min,
         autoscale_max=autoscale_max,
+        health_check_path=health_check_path,
+        upgrade_preference=upgrade_preference,
+        enable_staging_slot=enable_staging_slot,
         vnet_id=net.vnet.id,
         common_tags=common_tags,
     ),
@@ -426,3 +436,4 @@ pulumi.export("storage_account_name", stor.storage_account.name)
 pulumi.export("app_config_endpoint", cfg.app_config.endpoint)
 pulumi.export("app_insights_connection_string", obs.app_insights.connection_string)
 pulumi.export("dns_resolver_inbound_ip", dns_resolver.inbound_ip)
+pulumi.export("web_app_staging_hostname", app.staging_hostname)
