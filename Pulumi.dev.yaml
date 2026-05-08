@@ -49,3 +49,7 @@ config:
   pulumi-azure-arch:enableStagingSlot: "false"
   # Log Analytics daily ingestion cap in GB (-1 = unlimited; increase for prod)
   pulumi-azure-arch:logDailyQuotaGb: "1"
+  # HTTPS — false = HTTP-only gateway (no KV cert dependency); true = TLS listener + redirect
+  pulumi-azure-arch:enableHttps: "false"
+  # Observability — false = skip App Insights app settings and all DiagnosticSettings
+  pulumi-azure-arch:enableObservability: "false"

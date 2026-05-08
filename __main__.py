@@ -121,6 +121,21 @@ enable_staging_slot: bool = config.get_bool("enableStagingSlot") or False
 # Log Analytics daily data cap in GB; set to -1 for unlimited (production).
 # A low cap prevents runaway ingestion costs in dev/test environments.
 log_daily_quota_gb: float = float(config.get("logDailyQuotaGb") or "1")
+# HTTPS / TLS — set to False to run the Application Gateway in HTTP-only mode.
+# When False: no TLS certificate is fetched from Key Vault, the HTTPS listener
+# and HTTP→HTTPS redirect are omitted, and the AppGW→KV role assignment is
+# skipped.  The Key Vault is still deployed (used by the Web App for secrets).
+# Note: get_bool() returns None when the key is absent (not False), so the
+# `is not None` guard is required — `None or True` would always be True,
+# silently ignoring an explicit "false" in the config file.
+_enable_https_cfg = config.get_bool("enableHttps")
+enable_https: bool = _enable_https_cfg if _enable_https_cfg is not None else True
+# Observability — set to False to skip Application Insights app settings and
+# all DiagnosticSettings (Key Vault, App Gateway, SQL).  The Log Analytics
+# Workspace and Application Insights resources are still deployed so they can
+# be re-enabled later without destroying and recreating them.
+_enable_obs_cfg = config.get_bool("enableObservability")
+enable_observability: bool = _enable_obs_cfg if _enable_obs_cfg is not None else True
 
 # ---------------------------------------------------------------------------
 # Runtime Azure context
@@ -232,7 +247,7 @@ kv = SecureKeyVaultComponent(
         kv_soft_delete_retention=kv_soft_delete_retention,
         vnet_id=net.vnet.id,
         pe_subnet_id=net.pe_subnet.id,
-        log_workspace_id=obs.log_workspace.id,
+        log_workspace_id=obs.log_workspace.id if enable_observability else None,
         common_tags=common_tags,
     ),
 )
@@ -250,7 +265,7 @@ app = AppServiceComponent(
         asp_capacity=asp_capacity,
         ase_zone_redundant=ase_zone_redundant,
         linux_fx_version=linux_fx_version,
-        app_insights_connection_string=obs.app_insights.connection_string,
+        app_insights_connection_string=obs.app_insights.connection_string if enable_observability else None,
         autoscale_min=autoscale_min,
         autoscale_max=autoscale_max,
         health_check_path=health_check_path,
@@ -268,9 +283,9 @@ gw = ApplicationGatewayComponent(
         rg_name=rg.name,
         rg_location=rg.location,
         appgw_subnet_id=net.appgw_subnet.id,
-        kv_cert_secret_url=kv.cert_secret_url,
+        kv_cert_secret_url=kv.cert_secret_url if enable_https else None,
         web_app_hostname=app.web_app.default_host_name,
-        log_workspace_id=obs.log_workspace.id,
+        log_workspace_id=obs.log_workspace.id if enable_observability else None,
         app_gw_capacity=app_gw_capacity,
         appgw_request_timeout=appgw_request_timeout,
         waf_alert_threshold=waf_alert_threshold,
@@ -294,7 +309,7 @@ db = SecureDatabaseComponent(
         sql_audit_retention_days=sql_audit_retention_days,
         vnet_id=net.vnet.id,
         pe_subnet_id=net.pe_subnet.id,
-        log_workspace_id=obs.log_workspace.id,
+        log_workspace_id=obs.log_workspace.id if enable_observability else None,
         common_tags=common_tags,
     ),
 )
@@ -359,19 +374,21 @@ dns_resolver = DnsResolverComponent(
 _web_app_principal_id = app.web_app.identity.principal_id
 
 # App Gateway managed identity → Key Vault Secrets User
-# Allows the gateway to pull the TLS certificate from Key Vault at runtime.
+# Only needed when HTTPS is enabled — the gateway fetches the TLS certificate
+# from Key Vault at runtime.  Skip when running in HTTP-only mode.
 # Built-in role: Key Vault Secrets User (4633458b-17de-408a-b874-0445c86b69e6)
-authorization.RoleAssignment(
-    f"{prefix}-appgw-kv-secrets-user",
-    scope=kv.key_vault.id,
-    role_definition_id=(
-        f"/subscriptions/{subscription_id}"
-        "/providers/Microsoft.Authorization/roleDefinitions"
-        "/4633458b-17de-408a-b874-0445c86b69e6"
-    ),
-    principal_id=gw.appgw_identity_principal_id,
-    principal_type="ServicePrincipal",
-)
+if enable_https:
+    authorization.RoleAssignment(
+        f"{prefix}-appgw-kv-secrets-user",
+        scope=kv.key_vault.id,
+        role_definition_id=(
+            f"/subscriptions/{subscription_id}"
+            "/providers/Microsoft.Authorization/roleDefinitions"
+            "/4633458b-17de-408a-b874-0445c86b69e6"
+        ),
+        principal_id=gw.appgw_identity_principal_id,
+        principal_type="ServicePrincipal",
+    )
 
 # Web App managed identity → Key Vault Secrets User
 authorization.RoleAssignment(
